@@ -143,6 +143,11 @@ void AudioPassthrough::run() {
             const size_t keepFloats = 48000 * 2 * 30 / 1000;
             HANDLE handles[2] = {evCap, evRen};
 
+            auto emit = [this](const float* d, UINT32 n) {
+                std::lock_guard<std::mutex> lk(tapMutex_);
+                if (tap_) tap_(d, n);
+            };
+
             while (!stop_.load()) {
                 DWORD wr = WaitForMultipleObjects(2, handles, FALSE, 200);
                 if (wr == WAIT_FAILED) break;
@@ -155,9 +160,12 @@ void AudioPassthrough::run() {
                     if (FAILED(cap->GetBuffer(&d, &n, &fl, nullptr, nullptr))) break;
                     if (fl & AUDCLNT_BUFFERFLAGS_SILENT) {
                         q.insert(q.end(), static_cast<size_t>(n) * 2, 0.0f);
+                        std::vector<float> zeros(static_cast<size_t>(n) * 2, 0.0f);
+                        emit(zeros.data(), n);
                     } else {
                         const float* f = reinterpret_cast<const float*>(d);
                         q.insert(q.end(), f, f + static_cast<size_t>(n) * 2);
+                        emit(f, n);
                     }
                     cap->ReleaseBuffer(n);
                 }

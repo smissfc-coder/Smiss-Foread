@@ -17,6 +17,14 @@ static void put(const wchar_t* sec, const wchar_t* key, const std::wstring& v, c
     WritePrivateProfileStringW(sec, key, v.c_str(), f);
 }
 
+void loadRecordSettings(Settings& s) {
+    const std::wstring p = iniFilePath();
+    int mbps = static_cast<int>(GetPrivateProfileIntW(L"record", L"mbps", 20, p.c_str()));
+    if (mbps < 5) mbps = 5;
+    if (mbps > 60) mbps = 60;
+    s.recordMbps = mbps;
+}
+
 void saveSettings(const Settings& s) {
     const std::wstring p = iniFilePath();
     const wchar_t* f = p.c_str();
@@ -38,4 +46,6 @@ void saveSettings(const Settings& s) {
     put(L"audio", L"enabled", s.audioEnabled ? L"1" : L"0", f);
     put(L"audio", L"device", s.audioDevice, f);
     put(L"audio", L"volume", std::to_wstring(s.audioVolume), f);
+
+    put(L"record", L"mbps", std::to_wstring(s.recordMbps), f);
 }

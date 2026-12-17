@@ -16,6 +16,7 @@
 
 #include "AudioPassthrough.h"
 #include "MpvPlayer.h"
+#include "Recorder.h"
 #include "Renderer.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -39,7 +40,7 @@ const Preset kPresets[] = {
 const char* const kHwdec[] = {"auto-safe", "auto", "no", "d3d11va", "d3d11va-copy"};
 const char* const kRange[] = {"auto", "full", "limited"};
 
-enum Pending { kNone = 0, kOpen, kFullscreen, kTab };
+enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord };
 
 struct App {
     ViewerConfig* cfg = nullptr;
@@ -47,6 +48,7 @@ struct App {
     Renderer renderer;
     MpvPlayer mpv;
     AudioPassthrough audio;
+    Recorder rec;
     bool playerMode = false;
     bool captureOn = false;
     bool fullscreen = false;
@@ -116,10 +118,20 @@ bool startCapture(App& a) {
 }
 
 void stopCapture(App& a) {
+    a.rec.stop();
     a.audio.stop();
     if (!a.captureOn) return;
     a.cfg->capture->stop();
     a.captureOn = false;
+}
+
+void toggleRecord(App& a) {
+    if (a.rec.recording()) {
+        a.rec.stop();
+        return;
+    }
+    if (!a.captureOn || a.playerMode) return;
+    a.rec.start(a.cfg->settings.fps, a.cfg->settings.recordMbps, a.audio.running());
 }
 
 void setPlayerMode(App& a, bool player) {
@@ -324,8 +336,22 @@ void drawBar(App& a) {
             ImGui::SameLine();
             drawActions(a);
         } else {
+            const ImVec4 red(0.95f, 0.25f, 0.25f, 1.0f);
+            const bool recNow = a.rec.recording();
+            if (recNow) ImGui::TextColored(red, "REC %s", fmtTime(a.rec.elapsedSeconds()).c_str());
+            else ImGui::TextUnformatted("Capture");
+            ImGui::SameLine();
             const char* audioTxt = !a.audio.running() ? "no audio" : (a.audio.muted() ? "muted" : "audio on");
-            ImGui::Text("Capture  |  %d fps in  |  %d fps shown  |  %s", a.capFps, a.dispFps, audioTxt);
+            ImGui::Text("|  %d fps in  |  %d fps shown  |  %s", a.capFps, a.dispFps, audioTxt);
+            ImGui::SameLine();
+            if (recNow) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.15f, 1.0f));
+            if (ImGui::Button(recNow ? "Stop recording" : "Record")) a.pending = kRecord;
+            if (recNow) ImGui::PopStyleColor();
+            const std::wstring recStatus = a.rec.status();
+            if (!recNow && !recStatus.empty()) {
+                ImGui::SameLine();
+                ImGui::TextColored(red, "%s", toUtf8(recStatus).c_str());
+            }
 
             if (ImGui::Button(a.audio.muted() ? "Unmute" : "Mute")) a.audio.setMuted(!a.audio.muted());
             ImGui::SameLine();
@@ -400,6 +426,13 @@ void drawSettings(App& a) {
             ImGui::EndCombo();
         }
 
+        ImGui::SeparatorText("Recording");
+        ImGui::SetNextItemWidth(380.0f);
+        ImGui::SliderInt("Video bitrate (Mbps)", &s.recordMbps, 5, 60);
+        ImGui::TextDisabled("Saved to Videos/Smiss Captures. F9 starts and stops.");
+        const std::wstring lastPath = a.rec.path();
+        if (!lastPath.empty()) ImGui::TextDisabled("Last file: %s", toUtf8(lastPath).c_str());
+
         ImGui::SeparatorText("Player");
         ImGui::SetNextItemWidth(380.0f);
         if (ImGui::BeginCombo("Hardware decoding", s.hwdec.c_str())) {
@@ -446,6 +479,7 @@ void drawUi(App& a) {
 void onKey(App& a, WPARAM vk) {
     switch (vk) {
     case VK_F11: toggleFullscreen(a); return;
+    case VK_F9: toggleRecord(a); return;
     case VK_F1:
         if (a.showSettings) a.showSettings = false;
         else openSettings(a);
@@ -543,6 +577,8 @@ int runViewer(ViewerConfig& cfg) {
     wc.lpszClassName = L"SmissCaptureWnd";
     RegisterClassW(&wc);
 
+    loadRecordSettings(cfg.settings);
+
     App app;
     app.cfg = &cfg;
     app.rangeMode = cfg.settings.rangeMode;
@@ -560,6 +596,8 @@ int runViewer(ViewerConfig& cfg) {
     app.renderer.setRangeOverride(app.rangeMode);
     initUi(app);
     app.renderer.setOverlay([&app]() { drawUi(app); });
+    cfg.queue->setTap([&app](const std::shared_ptr<Frame>& f) { app.rec.submitVideo(f); });
+    app.audio.setTap([&app](const float* d, unsigned int n) { app.rec.submitAudio(d, n); });
     g_app = &app;
 
     if (cfg.startInPlayer) {
@@ -572,6 +610,8 @@ int runViewer(ViewerConfig& cfg) {
             setPlayerMode(app, true);
             if (!app.playerMode) {
                 g_app = nullptr;
+                cfg.queue->setTap(nullptr);
+                app.audio.setTap(nullptr);
                 app.renderer.setOverlay(nullptr);
                 shutdownUi();
                 return 1;
@@ -600,6 +640,7 @@ int runViewer(ViewerConfig& cfg) {
         if (p == kOpen) openDialog(app);
         else if (p == kFullscreen) toggleFullscreen(app);
         else if (p == kTab) setPlayerMode(app, !app.playerMode);
+        else if (p == kRecord) toggleRecord(app);
 
         if (app.playerMode) {
             app.mpv.pumpEvents();
@@ -625,8 +666,9 @@ int runViewer(ViewerConfig& cfg) {
                 if (!app.audio.running()) swprintf(audioTxt, 48, L"no audio");
                 else if (app.audio.muted()) swprintf(audioTxt, 48, L"muted");
                 else swprintf(audioTxt, 48, L"vol %d%%", app.audioVol);
-                swprintf(title, 260, L"Smiss Capture  |  capture %d fps  |  display %d fps  |  range %ls  |  %ls  |  F1 settings",
-                         uploaded, shown, range, audioTxt);
+                const wchar_t* recTxt = app.rec.recording() ? L"[REC] " : L"";
+                swprintf(title, 260, L"%lsSmiss Capture  |  capture %d fps  |  display %d fps  |  range %ls  |  %ls  |  F1 settings, F9 record",
+                         recTxt, uploaded, shown, range, audioTxt);
             }
             SetWindowTextW(app.hwnd, title);
             app.capFps = uploaded;
@@ -641,6 +683,8 @@ int runViewer(ViewerConfig& cfg) {
     app.renderer.setOverlay(nullptr);
     app.mpv.shutdown();
     stopCapture(app);
+    cfg.queue->setTap(nullptr);
+    app.audio.setTap(nullptr);
     shutdownUi();
     return 0;
 }

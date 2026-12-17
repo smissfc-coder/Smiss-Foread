@@ -18,6 +18,7 @@ add_executable(smiss_capture
   src/SettingsSave.cpp
   src/MpvPlayer.cpp
   src/AudioPassthrough.cpp
+  src/Recorder.cpp
 )
 target_link_libraries(smiss_capture PRIVATE core)
 

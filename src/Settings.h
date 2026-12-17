@@ -19,10 +19,14 @@ struct Settings {
     bool audioEnabled = true;
     std::wstring audioDevice;  // empty = match the video device name
     int audioVolume = 100;
+    int recordMbps = 20;  // recording video bitrate
 };
 
 // Reads settings.ini next to the exe. Creates it with defaults on first run.
 Settings loadSettings();
+
+// Reads the [record] section (kept separate from loadSettings).
+void loadRecordSettings(Settings& s);
 
 // Writes every setting back to settings.ini.
 void saveSettings(const Settings& s);
