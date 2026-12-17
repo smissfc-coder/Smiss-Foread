@@ -24,6 +24,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr int kHideSeconds = 3;
+
 struct Preset {
     int w;
     int h;
@@ -54,7 +56,9 @@ struct App {
     LONG_PTR prevStyle = 0;
 
     Pending pending = kNone;
-    Clock::time_point lastMove = Clock::now();
+    Clock::time_point lastMove = Clock::now() - std::chrono::hours(1);
+    int lastX = -1;
+    int lastY = -1;
     bool barHover = false;
     bool showSettings = false;
     bool saved = false;
@@ -430,9 +434,8 @@ void drawUi(App& a) {
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    bool recent = Clock::now() - a.lastMove < std::chrono::seconds(3);
-    bool paused = a.playerMode && a.mpv.getFlag("pause", false);
-    if (recent || a.barHover || a.showSettings || paused) drawBar(a);
+    bool recent = Clock::now() - a.lastMove < std::chrono::seconds(kHideSeconds);
+    if (recent || a.barHover || a.showSettings) drawBar(a);
     else a.barHover = false;
     if (a.showSettings) drawSettings(a);
 
@@ -498,7 +501,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (a && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput)) onKey(*a, wp);
         return 0;
     case WM_MOUSEMOVE:
-        if (a) a->lastMove = Clock::now();
+        if (a) {
+            int x = GET_X_LPARAM(lp);
+            int y = GET_Y_LPARAM(lp);
+            if (x != a->lastX || y != a->lastY) {
+                a->lastX = x;
+                a->lastY = y;
+                a->lastMove = Clock::now();
+            }
+        }
         return 0;
     case WM_MOUSEWHEEL:
         if (a && !uiMouse) changeVolume(*a, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5);
