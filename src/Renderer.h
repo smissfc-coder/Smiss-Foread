@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <utility>
 
 #include "Frame.h"
 
@@ -19,11 +20,18 @@ public:
     // Lets another renderer (libmpv) draw into the back buffer, then presents.
     void drawExternal(const std::function<void(ID3D11Texture2D*)>& fn);
     ID3D11Device* device() const { return dev_.Get(); }
+    ID3D11DeviceContext* context() const { return ctx_.Get(); }
     void setRangeOverride(int mode) { rangeMode_ = mode; }  // 0 auto, 1 full, 2 limited
+
+    // Same as draw()/drawExternal() but runs the overlay callback (UI) before presenting.
+    void setOverlay(std::function<void()> fn) { overlay_ = std::move(fn); }
+    void drawWithOverlay();
+    void drawExternalWithOverlay(const std::function<void(ID3D11Texture2D*)>& fn);
 
 private:
     bool createTexture(uint32_t texW, uint32_t texH);
     bool createBackbufferView();
+    void runOverlay();
 
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D11Device> dev_;
@@ -41,4 +49,5 @@ private:
     UINT winW_ = 0;
     UINT winH_ = 0;
     int rangeMode_ = 0;
+    std::function<void()> overlay_;
 };

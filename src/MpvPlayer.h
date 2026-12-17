@@ -18,6 +18,8 @@ public:
     void loadFile(const std::wstring& path);
     void command(const char* a, const char* b = nullptr, const char* c = nullptr, const char* d = nullptr);
     void commandv(const std::vector<std::string>& args);
+    double getDouble(const char* name, double def = 0.0);
+    bool getFlag(const char* name, bool def = false);
     void pumpEvents();
     void render(ID3D11Texture2D* target);
     void reportSwap();

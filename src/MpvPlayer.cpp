@@ -18,6 +18,7 @@ struct MpvPlayer::Impl {
     decltype(&mpv_terminate_destroy) fDestroy = nullptr;
     decltype(&mpv_set_option_string) fSetOpt = nullptr;
     decltype(&mpv_command) fCommand = nullptr;
+    decltype(&mpv_get_property) fGet = nullptr;
     decltype(&mpv_wait_event) fWait = nullptr;
     decltype(&mpv_render_context_create) fRcCreate = nullptr;
     decltype(&mpv_render_context_render) fRcRender = nullptr;
@@ -60,7 +61,8 @@ bool MpvPlayer::init(ID3D11Device* device, int volume, const std::string& hwdec)
 
     bool ok = sym(m.dll, "mpv_create", m.fCreate) && sym(m.dll, "mpv_initialize", m.fInit) &&
               sym(m.dll, "mpv_terminate_destroy", m.fDestroy) && sym(m.dll, "mpv_set_option_string", m.fSetOpt) &&
-              sym(m.dll, "mpv_command", m.fCommand) && sym(m.dll, "mpv_wait_event", m.fWait) &&
+              sym(m.dll, "mpv_command", m.fCommand) && sym(m.dll, "mpv_get_property", m.fGet) &&
+              sym(m.dll, "mpv_wait_event", m.fWait) &&
               sym(m.dll, "mpv_render_context_create", m.fRcCreate) &&
               sym(m.dll, "mpv_render_context_render", m.fRcRender) &&
               sym(m.dll, "mpv_render_context_free", m.fRcFree) &&
@@ -81,7 +83,7 @@ bool MpvPlayer::init(ID3D11Device* device, int volume, const std::string& hwdec)
     m.fSetOpt(m.h, "hwdec", hwdec.c_str());
     m.fSetOpt(m.h, "keep-open", "yes");
     m.fSetOpt(m.h, "idle", "yes");
-    m.fSetOpt(m.h, "osc", "yes");
+    m.fSetOpt(m.h, "osc", "no");
     m.fSetOpt(m.h, "input-default-bindings", "no");
     m.fSetOpt(m.h, "input-vo-keyboard", "no");
     std::string vol = std::to_string(volume);
@@ -124,6 +126,20 @@ void MpvPlayer::commandv(const std::vector<std::string>& args) {
     for (const auto& s : args) v.push_back(s.c_str());
     v.push_back(nullptr);
     p_->fCommand(p_->h, v.data());
+}
+
+double MpvPlayer::getDouble(const char* name, double def) {
+    if (!p_ || !p_->h || !p_->fGet) return def;
+    double v = 0.0;
+    if (p_->fGet(p_->h, name, MPV_FORMAT_DOUBLE, &v) < 0) return def;
+    return v;
+}
+
+bool MpvPlayer::getFlag(const char* name, bool def) {
+    if (!p_ || !p_->h || !p_->fGet) return def;
+    int v = 0;
+    if (p_->fGet(p_->h, name, MPV_FORMAT_FLAG, &v) < 0) return def;
+    return v != 0;
 }
 
 void MpvPlayer::pumpEvents() {
@@ -177,6 +193,8 @@ bool MpvPlayer::init(ID3D11Device*, int, const std::string&) {
 void MpvPlayer::loadFile(const std::wstring&) {}
 void MpvPlayer::command(const char*, const char*, const char*, const char*) {}
 void MpvPlayer::commandv(const std::vector<std::string>&) {}
+double MpvPlayer::getDouble(const char*, double def) { return def; }
+bool MpvPlayer::getFlag(const char*, bool def) { return def; }
 void MpvPlayer::pumpEvents() {}
 void MpvPlayer::render(ID3D11Texture2D*) {}
 void MpvPlayer::reportSwap() {}

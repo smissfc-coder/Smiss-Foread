@@ -23,3 +23,6 @@ struct Settings {
 
 // Reads settings.ini next to the exe. Creates it with defaults on first run.
 Settings loadSettings();
+
+// Writes every setting back to settings.ini.
+void saveSettings(const Settings& s);
