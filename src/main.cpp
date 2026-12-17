@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 
+#include "AudioPassthrough.h"
 #include "MfEnumerate.h"
 #include "MfVideoSource.h"
 #include "Settings.h"
@@ -18,6 +19,7 @@
 //        smiss_capture <file>           play a file in the player
 //        smiss_capture --play [file]    start in the player
 //        smiss_capture --list           list capture devices
+//        smiss_capture --audio-list     list audio capture devices
 //        smiss_capture --test           5 second capture test
 static bool allDigits(const std::wstring& s) {
     if (s.empty()) return false;
@@ -30,11 +32,12 @@ int wmain(int argc, wchar_t** argv) {
     if (FAILED(MFStartup(MF_VERSION))) return 1;
 
     Settings st = loadSettings();
-    bool list = false, test = false, play = false;
+    bool list = false, audioList = false, test = false, play = false;
     std::wstring file;
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         if (a == L"--list") list = true;
+        else if (a == L"--audio-list") audioList = true;
         else if (a == L"--test") test = true;
         else if (a == L"--play") play = true;
         else if (allDigits(a)) st.device = _wtoi(a.c_str());
@@ -47,6 +50,9 @@ int wmain(int argc, wchar_t** argv) {
         for (size_t i = 0; i < devices.size(); ++i) {
             std::wprintf(L"[%zu] %ls (%zu modes)\n", i, devices[i].name.c_str(), devices[i].modes.size());
         }
+    } else if (audioList) {
+        auto names = AudioPassthrough::listCaptureDevices();
+        for (size_t i = 0; i < names.size(); ++i) std::wprintf(L"[%zu] %ls\n", i, names[i].c_str());
     } else {
         CaptureRequest req;
         req.width = st.width;

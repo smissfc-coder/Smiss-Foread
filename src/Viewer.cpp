@@ -1,6 +1,7 @@
 #include "Viewer.h"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commdlg.h>
 #include <shellapi.h>
 
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <string>
 
+#include "AudioPassthrough.h"
 #include "MpvPlayer.h"
 #include "Renderer.h"
 
@@ -18,10 +20,12 @@ struct App {
     HWND hwnd = nullptr;
     Renderer renderer;
     MpvPlayer mpv;
+    AudioPassthrough audio;
     bool playerMode = false;
     bool captureOn = false;
     bool fullscreen = false;
     int rangeMode = 0;
+    int audioVol = 100;
     WINDOWPLACEMENT prevPlacement = {sizeof(WINDOWPLACEMENT)};
     LONG_PTR prevStyle = 0;
 };
@@ -37,10 +41,18 @@ bool startCapture(App& a) {
     if (a.captureOn) return true;
     if (!a.cfg->capture->open(a.cfg->settings.device)) return false;
     a.captureOn = a.cfg->capture->start(*a.cfg->queue);
+    if (a.captureOn && a.cfg->settings.audioEnabled) {
+        std::wstring hint = a.cfg->settings.audioDevice.empty() ? a.cfg->capture->deviceName() : a.cfg->settings.audioDevice;
+        a.audio.setVolume(a.audioVol);
+        if (!a.audio.start(hint)) {
+            std::fprintf(stderr, "No capture audio device matched. Run with --audio-list and set [audio] device in settings.ini.\n");
+        }
+    }
     return a.captureOn;
 }
 
 void stopCapture(App& a) {
+    a.audio.stop();
     if (!a.captureOn) return;
     a.cfg->capture->stop();
     a.captureOn = false;
@@ -106,6 +118,17 @@ void toggleFullscreen(App& a) {
     }
 }
 
+void changeVolume(App& a, int delta) {
+    if (a.playerMode) {
+        a.mpv.command("osd-auto", "add", "volume", delta > 0 ? "5" : "-5");
+    } else {
+        a.audioVol += delta;
+        if (a.audioVol < 0) a.audioVol = 0;
+        if (a.audioVol > 100) a.audioVol = 100;
+        a.audio.setVolume(a.audioVol);
+    }
+}
+
 void onKey(App& a, WPARAM vk) {
     switch (vk) {
     case VK_F11: toggleFullscreen(a); return;
@@ -121,6 +144,12 @@ void onKey(App& a, WPARAM vk) {
         if (vk == 'R') {
             a.rangeMode = (a.rangeMode + 1) % 3;
             a.renderer.setRangeOverride(a.rangeMode);
+        } else if (vk == 'M') {
+            a.audio.setMuted(!a.audio.muted());
+        } else if (vk == VK_UP) {
+            changeVolume(a, 5);
+        } else if (vk == VK_DOWN) {
+            changeVolume(a, -5);
         }
         return;
     }
@@ -131,8 +160,8 @@ void onKey(App& a, WPARAM vk) {
     case VK_RIGHT: a.mpv.command("osd-auto", "seek", "5"); break;
     case VK_PRIOR: a.mpv.command("osd-auto", "seek", "60"); break;
     case VK_NEXT: a.mpv.command("osd-auto", "seek", "-60"); break;
-    case VK_UP: a.mpv.command("osd-auto", "add", "volume", "5"); break;
-    case VK_DOWN: a.mpv.command("osd-auto", "add", "volume", "-5"); break;
+    case VK_UP: changeVolume(a, 5); break;
+    case VK_DOWN: changeVolume(a, -5); break;
     case 'M': a.mpv.command("osd-auto", "cycle", "mute"); break;
     case 'A': a.mpv.command("osd-auto", "cycle", "audio"); break;
     case 'S': a.mpv.command("osd-auto", "cycle", "sub"); break;
@@ -150,6 +179,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN:
         if (a) onKey(*a, wp);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (a && a->playerMode) {
+            a->mpv.commandv({"mouse", std::to_string(GET_X_LPARAM(lp)), std::to_string(GET_Y_LPARAM(lp))});
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (a && a->playerMode) {
+            a->mpv.commandv({"mouse", std::to_string(GET_X_LPARAM(lp)), std::to_string(GET_Y_LPARAM(lp)), "0", "single"});
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (a) changeVolume(*a, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5);
         return 0;
     case WM_LBUTTONDBLCLK:
         if (a) toggleFullscreen(*a);
@@ -183,6 +225,7 @@ int runViewer(ViewerConfig& cfg) {
     App app;
     app.cfg = &cfg;
     app.rangeMode = cfg.settings.rangeMode;
+    app.audioVol = cfg.settings.audioVolume;
 
     app.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Smiss Capture", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, cfg.settings.windowWidth, cfg.settings.windowHeight,
@@ -242,12 +285,17 @@ int runViewer(ViewerConfig& cfg) {
 
         auto now = clock::now();
         if (now - lastTitle >= std::chrono::seconds(1)) {
-            wchar_t title[200];
+            wchar_t title[260];
             if (app.playerMode) {
-                swprintf(title, 200, L"Smiss Capture  |  Player  |  display %d fps  |  O open, Tab capture, F11 fullscreen", shown);
+                swprintf(title, 260, L"Smiss Capture  |  Player  |  display %d fps  |  O open, Tab capture, F11 fullscreen", shown);
             } else {
                 const wchar_t* range = app.rangeMode == 0 ? L"auto" : (app.rangeMode == 1 ? L"full" : L"limited");
-                swprintf(title, 200, L"Smiss Capture  |  capture %d fps  |  display %d fps  |  range %ls (R)  |  Tab player", uploaded, shown, range);
+                wchar_t audioTxt[48];
+                if (!app.audio.running()) swprintf(audioTxt, 48, L"no audio");
+                else if (app.audio.muted()) swprintf(audioTxt, 48, L"muted");
+                else swprintf(audioTxt, 48, L"vol %d%%", app.audioVol);
+                swprintf(title, 260, L"Smiss Capture  |  capture %d fps  |  display %d fps  |  range %ls (R)  |  %ls (M, wheel)  |  Tab player",
+                         uploaded, shown, range, audioTxt);
             }
             SetWindowTextW(app.hwnd, title);
             lastTitle = now;

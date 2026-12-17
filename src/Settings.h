@@ -16,6 +16,9 @@ struct Settings {
     int windowWidth = 1280;
     int windowHeight = 720;
     bool fullscreen = false;
+    bool audioEnabled = true;
+    std::wstring audioDevice;  // empty = match the video device name
+    int audioVolume = 100;
 };
 
 // Reads settings.ini next to the exe. Creates it with defaults on first run.

@@ -10,6 +10,12 @@ static std::wstring iniPath() {
     return (slash == std::wstring::npos ? L"" : p.substr(0, slash + 1)) + L"settings.ini";
 }
 
+static void ensureKey(const wchar_t* sec, const wchar_t* key, const wchar_t* def, const wchar_t* f) {
+    wchar_t b[8] = {};
+    GetPrivateProfileStringW(sec, key, L"\x01", b, 8, f);
+    if (b[0] == L'\x01') WritePrivateProfileStringW(sec, key, def, f);
+}
+
 Settings loadSettings() {
     Settings s;
     const std::wstring p = iniPath();
@@ -28,13 +34,16 @@ Settings loadSettings() {
         WritePrivateProfileStringW(L"window", L"height", L"720", f);
         WritePrivateProfileStringW(L"window", L"fullscreen", L"0", f);
     }
+    ensureKey(L"audio", L"enabled", L"1", f);
+    ensureKey(L"audio", L"device", L"", f);
+    ensureKey(L"audio", L"volume", L"100", f);
 
     s.device = static_cast<int>(GetPrivateProfileIntW(L"capture", L"device", 0, f));
     s.width = GetPrivateProfileIntW(L"capture", L"width", 1920, f);
     s.height = GetPrivateProfileIntW(L"capture", L"height", 1080, f);
     s.fps = static_cast<int>(GetPrivateProfileIntW(L"capture", L"fps", 60, f));
 
-    wchar_t buf[64] = {};
+    wchar_t buf[256] = {};
     GetPrivateProfileStringW(L"capture", L"format", L"YUY2", buf, 64, f);
     s.format = (_wcsicmp(buf, L"NV12") == 0) ? PixelFormat::NV12 : PixelFormat::YUY2;
 
@@ -55,5 +64,10 @@ Settings loadSettings() {
     s.windowWidth = static_cast<int>(GetPrivateProfileIntW(L"window", L"width", 1280, f));
     s.windowHeight = static_cast<int>(GetPrivateProfileIntW(L"window", L"height", 720, f));
     s.fullscreen = GetPrivateProfileIntW(L"window", L"fullscreen", 0, f) != 0;
+
+    s.audioEnabled = GetPrivateProfileIntW(L"audio", L"enabled", 1, f) != 0;
+    GetPrivateProfileStringW(L"audio", L"device", L"", buf, 256, f);
+    s.audioDevice = buf;
+    s.audioVolume = static_cast<int>(GetPrivateProfileIntW(L"audio", L"volume", 100, f));
     return s;
 }

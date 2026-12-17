@@ -81,6 +81,7 @@ bool MpvPlayer::init(ID3D11Device* device, int volume, const std::string& hwdec)
     m.fSetOpt(m.h, "hwdec", hwdec.c_str());
     m.fSetOpt(m.h, "keep-open", "yes");
     m.fSetOpt(m.h, "idle", "yes");
+    m.fSetOpt(m.h, "osc", "yes");
     m.fSetOpt(m.h, "input-default-bindings", "no");
     m.fSetOpt(m.h, "input-vo-keyboard", "no");
     std::string vol = std::to_string(volume);
@@ -115,6 +116,14 @@ void MpvPlayer::command(const char* a, const char* b, const char* c, const char*
     if (!p_ || !p_->h) return;
     const char* args[] = {a, b, c, d, nullptr};
     p_->fCommand(p_->h, args);
+}
+
+void MpvPlayer::commandv(const std::vector<std::string>& args) {
+    if (!p_ || !p_->h || args.empty()) return;
+    std::vector<const char*> v;
+    for (const auto& s : args) v.push_back(s.c_str());
+    v.push_back(nullptr);
+    p_->fCommand(p_->h, v.data());
 }
 
 void MpvPlayer::pumpEvents() {
@@ -167,6 +176,7 @@ bool MpvPlayer::init(ID3D11Device*, int, const std::string&) {
 }
 void MpvPlayer::loadFile(const std::wstring&) {}
 void MpvPlayer::command(const char*, const char*, const char*, const char*) {}
+void MpvPlayer::commandv(const std::vector<std::string>&) {}
 void MpvPlayer::pumpEvents() {}
 void MpvPlayer::render(ID3D11Texture2D*) {}
 void MpvPlayer::reportSwap() {}
