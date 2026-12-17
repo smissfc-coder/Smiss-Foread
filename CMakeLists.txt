@@ -7,7 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(core INTERFACE)
 target_include_directories(core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-add_executable(smiss_capture src/main.cpp)
+add_executable(smiss_capture
+  src/main.cpp
+  src/MfEnumerate.cpp
+)
 target_link_libraries(smiss_capture PRIVATE core)
 
 if(WIN32)
