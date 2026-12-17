@@ -1,22 +1,166 @@
 #include "Viewer.h"
 
 #include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
 
 #include <chrono>
 #include <cstdio>
+#include <string>
 
+#include "MpvPlayer.h"
 #include "Renderer.h"
 
-static Renderer* g_renderer = nullptr;
+namespace {
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+struct App {
+    ViewerConfig* cfg = nullptr;
+    HWND hwnd = nullptr;
+    Renderer renderer;
+    MpvPlayer mpv;
+    bool playerMode = false;
+    bool captureOn = false;
+    bool fullscreen = false;
+    int rangeMode = 0;
+    WINDOWPLACEMENT prevPlacement = {sizeof(WINDOWPLACEMENT)};
+    LONG_PTR prevStyle = 0;
+};
+
+App* g_app = nullptr;
+
+bool ensureMpv(App& a) {
+    if (a.mpv.ready()) return true;
+    return a.mpv.init(a.renderer.device(), a.cfg->settings.volume, a.cfg->settings.hwdec);
+}
+
+bool startCapture(App& a) {
+    if (a.captureOn) return true;
+    if (!a.cfg->capture->open(a.cfg->settings.device)) return false;
+    a.captureOn = a.cfg->capture->start(*a.cfg->queue);
+    return a.captureOn;
+}
+
+void stopCapture(App& a) {
+    if (!a.captureOn) return;
+    a.cfg->capture->stop();
+    a.captureOn = false;
+}
+
+void setPlayerMode(App& a, bool player) {
+    if (player == a.playerMode) return;
+    if (player) {
+        if (!ensureMpv(a)) {
+            SetWindowTextW(a.hwnd, L"Smiss Capture | Player unavailable (libmpv not found)");
+            return;
+        }
+        stopCapture(a);
+        a.playerMode = true;
+    } else {
+        a.mpv.command("set", "pause", "yes");
+        if (!startCapture(a)) {
+            SetWindowTextW(a.hwnd, L"Smiss Capture | Could not open capture device");
+            return;
+        }
+        a.playerMode = false;
+    }
+}
+
+void openFile(App& a, const std::wstring& path) {
+    if (!ensureMpv(a)) {
+        SetWindowTextW(a.hwnd, L"Smiss Capture | Player unavailable (libmpv not found)");
+        return;
+    }
+    setPlayerMode(a, true);
+    a.mpv.loadFile(path);
+}
+
+void openDialog(App& a) {
+    wchar_t file[MAX_PATH * 4] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = a.hwnd;
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH * 4;
+    ofn.lpstrFilter = L"Media files\0*.mp4;*.mkv;*.avi;*.mov;*.webm;*.ts;*.m2ts;*.wmv;*.mp3;*.flac;*.wav;*.m4a;*.ogg;*.opus\0All files\0*.*\0";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if (GetOpenFileNameW(&ofn)) openFile(a, file);
+}
+
+void toggleFullscreen(App& a) {
+    if (!a.fullscreen) {
+        GetWindowPlacement(a.hwnd, &a.prevPlacement);
+        a.prevStyle = GetWindowLongPtrW(a.hwnd, GWL_STYLE);
+        MONITORINFO mi = {sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongPtrW(a.hwnd, GWL_STYLE, a.prevStyle & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW));
+        SetWindowPos(a.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        a.fullscreen = true;
+    } else {
+        SetWindowLongPtrW(a.hwnd, GWL_STYLE, a.prevStyle);
+        SetWindowPlacement(a.hwnd, &a.prevPlacement);
+        SetWindowPos(a.hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        a.fullscreen = false;
+    }
+}
+
+void onKey(App& a, WPARAM vk) {
+    switch (vk) {
+    case VK_F11: toggleFullscreen(a); return;
+    case VK_ESCAPE:
+        if (a.fullscreen) toggleFullscreen(a);
+        else DestroyWindow(a.hwnd);
+        return;
+    case VK_TAB: setPlayerMode(a, !a.playerMode); return;
+    case 'O': openDialog(a); return;
+    }
+
+    if (!a.playerMode) {
+        if (vk == 'R') {
+            a.rangeMode = (a.rangeMode + 1) % 3;
+            a.renderer.setRangeOverride(a.rangeMode);
+        }
+        return;
+    }
+
+    switch (vk) {
+    case VK_SPACE: a.mpv.command("osd-auto", "cycle", "pause"); break;
+    case VK_LEFT: a.mpv.command("osd-auto", "seek", "-5"); break;
+    case VK_RIGHT: a.mpv.command("osd-auto", "seek", "5"); break;
+    case VK_PRIOR: a.mpv.command("osd-auto", "seek", "60"); break;
+    case VK_NEXT: a.mpv.command("osd-auto", "seek", "-60"); break;
+    case VK_UP: a.mpv.command("osd-auto", "add", "volume", "5"); break;
+    case VK_DOWN: a.mpv.command("osd-auto", "add", "volume", "-5"); break;
+    case 'M': a.mpv.command("osd-auto", "cycle", "mute"); break;
+    case 'A': a.mpv.command("osd-auto", "cycle", "audio"); break;
+    case 'S': a.mpv.command("osd-auto", "cycle", "sub"); break;
+    case VK_OEM_4: a.mpv.command("osd-auto", "add", "speed", "-0.1"); break;
+    case VK_OEM_6: a.mpv.command("osd-auto", "add", "speed", "0.1"); break;
+    case VK_BACK: a.mpv.command("osd-auto", "set", "speed", "1"); break;
+    }
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* a = g_app;
     switch (msg) {
     case WM_SIZE:
-        if (g_renderer && wp != SIZE_MINIMIZED) g_renderer->resize(LOWORD(lp), HIWORD(lp));
+        if (a && wp != SIZE_MINIMIZED) a->renderer.resize(LOWORD(lp), HIWORD(lp));
         return 0;
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) DestroyWindow(hwnd);
+        if (a) onKey(*a, wp);
         return 0;
+    case WM_LBUTTONDBLCLK:
+        if (a) toggleFullscreen(*a);
+        return 0;
+    case WM_DROPFILES: {
+        HDROP drop = reinterpret_cast<HDROP>(wp);
+        wchar_t path[MAX_PATH * 4] = {};
+        if (a && DragQueryFileW(drop, 0, path, MAX_PATH * 4)) openFile(*a, path);
+        DragFinish(drop);
+        return 0;
+    }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -24,25 +168,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int runViewer(FrameQueue& queue) {
+}  // namespace
+
+int runViewer(ViewerConfig& cfg) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSW wc = {};
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"SmissCaptureWnd";
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Smiss Capture", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720, nullptr, nullptr, inst, nullptr);
-    if (!hwnd) return 1;
+    App app;
+    app.cfg = &cfg;
+    app.rangeMode = cfg.settings.rangeMode;
 
-    Renderer renderer;
-    if (!renderer.init(hwnd)) {
+    app.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Smiss Capture", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               CW_USEDEFAULT, CW_USEDEFAULT, cfg.settings.windowWidth, cfg.settings.windowHeight,
+                               nullptr, nullptr, inst, nullptr);
+    if (!app.hwnd) return 1;
+
+    if (!app.renderer.init(app.hwnd)) {
         std::fprintf(stderr, "Renderer init failed.\n");
         return 1;
     }
-    g_renderer = &renderer;
+    app.renderer.setRangeOverride(app.rangeMode);
+    g_app = &app;
+
+    if (cfg.startInPlayer) {
+        setPlayerMode(app, true);
+        if (app.playerMode && !cfg.file.empty()) app.mpv.loadFile(cfg.file);
+    }
+    if (!app.playerMode) {
+        if (!startCapture(app)) {
+            std::fprintf(stderr, "Could not open the capture device. Falling back to the player.\n");
+            setPlayerMode(app, true);
+            if (!app.playerMode) {
+                g_app = nullptr;
+                return 1;
+            }
+        }
+    }
+    if (cfg.settings.fullscreen) toggleFullscreen(app);
 
     using clock = std::chrono::steady_clock;
     auto lastTitle = clock::now();
@@ -59,23 +227,37 @@ int runViewer(FrameQueue& queue) {
         }
         if (!running) break;
 
-        if (auto f = queue.take()) {
-            renderer.upload(*f);
-            ++uploaded;
+        if (app.playerMode) {
+            app.mpv.pumpEvents();
+            app.renderer.drawExternal([&](ID3D11Texture2D* target) { app.mpv.render(target); });
+            app.mpv.reportSwap();
+        } else {
+            if (auto f = cfg.queue->take()) {
+                app.renderer.upload(*f);
+                ++uploaded;
+            }
+            app.renderer.draw();
         }
-        renderer.draw();
         ++shown;
 
         auto now = clock::now();
         if (now - lastTitle >= std::chrono::seconds(1)) {
-            wchar_t title[128];
-            swprintf(title, 128, L"Smiss Capture  |  capture %d fps  |  display %d fps", uploaded, shown);
-            SetWindowTextW(hwnd, title);
+            wchar_t title[200];
+            if (app.playerMode) {
+                swprintf(title, 200, L"Smiss Capture  |  Player  |  display %d fps  |  O open, Tab capture, F11 fullscreen", shown);
+            } else {
+                const wchar_t* range = app.rangeMode == 0 ? L"auto" : (app.rangeMode == 1 ? L"full" : L"limited");
+                swprintf(title, 200, L"Smiss Capture  |  capture %d fps  |  display %d fps  |  range %ls (R)  |  Tab player", uploaded, shown, range);
+            }
+            SetWindowTextW(app.hwnd, title);
             lastTitle = now;
             shown = 0;
             uploaded = 0;
         }
     }
-    g_renderer = nullptr;
+
+    app.mpv.shutdown();
+    stopCapture(app);
+    g_app = nullptr;
     return 0;
 }

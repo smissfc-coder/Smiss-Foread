@@ -97,9 +97,8 @@ bool Renderer::init(HWND hwnd) {
 }
 
 bool Renderer::createBackbufferView() {
-    Ptr<ID3D11Texture2D> bb;
-    if (FAILED(swap_->GetBuffer(0, IID_PPV_ARGS(&bb)))) return false;
-    if (FAILED(dev_->CreateRenderTargetView(bb.Get(), nullptr, &rtv_))) return false;
+    if (FAILED(swap_->GetBuffer(0, IID_PPV_ARGS(&bb_)))) return false;
+    if (FAILED(dev_->CreateRenderTargetView(bb_.Get(), nullptr, &rtv_))) return false;
     DXGI_SWAP_CHAIN_DESC1 d = {};
     swap_->GetDesc1(&d);
     winW_ = d.Width;
@@ -111,6 +110,7 @@ void Renderer::resize(UINT w, UINT h) {
     if (!swap_ || w == 0 || h == 0) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     rtv_.Reset();
+    bb_.Reset();
     swap_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
     createBackbufferView();
 }
@@ -144,7 +144,8 @@ void Renderer::upload(const Frame& f) {
         if (!createTexture(tw, f.height)) return;
     }
 
-    float params[4] = {f.fullRange ? 1.0f : 0.0f, 0, 0, 0};
+    bool full = (rangeMode_ == 0) ? f.fullRange : (rangeMode_ == 1);
+    float params[4] = {full ? 1.0f : 0.0f, 0, 0, 0};
     ctx_->UpdateSubresource(cb_.Get(), 0, nullptr, params, 0, 0);
 
     D3D11_MAPPED_SUBRESOURCE m = {};
@@ -187,5 +188,11 @@ void Renderer::draw() {
         ctx_->Draw(3, 0);
     }
 
+    swap_->Present(1, 0);
+}
+
+void Renderer::drawExternal(const std::function<void(ID3D11Texture2D*)>& fn) {
+    if (!bb_ || winW_ == 0 || winH_ == 0) return;
+    fn(bb_.Get());
     swap_->Present(1, 0);
 }

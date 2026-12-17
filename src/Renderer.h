@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <functional>
 
 #include "Frame.h"
 
@@ -15,6 +16,11 @@ public:
     void upload(const Frame& f);
     void draw();
 
+    // Lets another renderer (libmpv) draw into the back buffer, then presents.
+    void drawExternal(const std::function<void(ID3D11Texture2D*)>& fn);
+    ID3D11Device* device() const { return dev_.Get(); }
+    void setRangeOverride(int mode) { rangeMode_ = mode; }  // 0 auto, 1 full, 2 limited
+
 private:
     bool createTexture(uint32_t texW, uint32_t texH);
     bool createBackbufferView();
@@ -23,6 +29,7 @@ private:
     Ptr<ID3D11Device> dev_;
     Ptr<ID3D11DeviceContext> ctx_;
     Ptr<IDXGISwapChain1> swap_;
+    Ptr<ID3D11Texture2D> bb_;
     Ptr<ID3D11RenderTargetView> rtv_;
     Ptr<ID3D11Texture2D> tex_;
     Ptr<ID3D11ShaderResourceView> srv_;
@@ -33,4 +40,5 @@ private:
     uint32_t texH_ = 0;
     UINT winW_ = 0;
     UINT winH_ = 0;
+    int rangeMode_ = 0;
 };

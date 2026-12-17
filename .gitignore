@@ -5,3 +5,4 @@ CMakeUserPresets.json
 vcpkg_installed/
 *.user
 *.log
+third_party/mpv/

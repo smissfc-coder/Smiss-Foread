@@ -13,10 +13,27 @@ add_executable(smiss_capture
   src/MfVideoSource.cpp
   src/Renderer.cpp
   src/Viewer.cpp
+  src/Settings.cpp
+  src/MpvPlayer.cpp
 )
 target_link_libraries(smiss_capture PRIVATE core)
 
 if(WIN32)
-  target_link_libraries(smiss_capture PRIVATE mfplat mf mfreadwrite mfuuid d3d11 dxgi d3dcompiler ole32 user32)
+  target_link_libraries(smiss_capture PRIVATE mfplat mf mfreadwrite mfuuid d3d11 dxgi d3dcompiler ole32 user32 shell32 comdlg32)
   target_compile_definitions(smiss_capture PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+endif()
+
+# Optional libmpv player. Put the mpv headers in third_party/mpv/include/mpv
+# and libmpv-2.dll in third_party/mpv. The DLL is loaded at runtime.
+set(MPV_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mpv)
+if(EXISTS ${MPV_ROOT}/include/mpv/render_d3d11.h)
+  message(STATUS "libmpv headers found: player enabled")
+  target_include_directories(smiss_capture PRIVATE ${MPV_ROOT}/include)
+  target_compile_definitions(smiss_capture PRIVATE SMISS_HAVE_MPV)
+  if(EXISTS ${MPV_ROOT}/libmpv-2.dll)
+    add_custom_command(TARGET smiss_capture POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MPV_ROOT}/libmpv-2.dll $<TARGET_FILE_DIR:smiss_capture>)
+  endif()
+else()
+  message(WARNING "libmpv headers not found in third_party/mpv/include/mpv: building without the player")
 endif()
