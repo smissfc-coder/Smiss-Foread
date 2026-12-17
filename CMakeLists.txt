@@ -10,6 +10,7 @@ target_include_directories(core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(smiss_capture
   src/main.cpp
   src/MfEnumerate.cpp
+  src/MfVideoSource.cpp
 )
 target_link_libraries(smiss_capture PRIVATE core)
 
