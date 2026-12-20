@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -49,6 +50,19 @@ const Preset kPresets[] = {
 const int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
 const char* const kHwdec[] = {"auto-safe", "auto", "no", "d3d11va", "d3d11va-copy"};
 const char* const kRange[] = {"auto", "full", "limited"};
+const char* const kFitLabels[] = {"Keep window size", "Fit window to video", "Fit once, then stay"};
+
+struct Aspect {
+    const char* label;
+    const char* ratio;
+    bool stretch;
+    bool fill;
+};
+const Aspect kAspects[] = {
+    {"Auto (original)", "-1", false, false}, {"16:9", "16:9", false, false},          {"4:3", "4:3", false, false},
+    {"21:9", "21:9", false, false},           {"Stretch to window", "-1", true, false}, {"Fill window (crop)", "-1", false, true},
+};
+const int kAspectCount = static_cast<int>(sizeof(kAspects) / sizeof(kAspects[0]));
 
 struct Shortcut {
     const char* keys;
@@ -74,7 +88,7 @@ const Shortcut kShortcuts[] = {
 };
 const double kSpeeds[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 
-enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord, kClip, kShot, kApplyMode, kOpenRecent, kRestartAudio };
+enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord, kClip, kShot, kApplyMode, kOpenRecent, kRestartAudio, kFitWindow };
 
 struct App {
     ViewerConfig* cfg = nullptr;
@@ -109,6 +123,13 @@ struct App {
     std::vector<std::wstring> audioDevices;
     bool audioListed = false;
     std::vector<std::wstring> recent;
+
+    int fitMode = 0;
+    bool fitPending = false;
+    bool fittedOnce = false;
+    Clock::time_point fitNotBefore;
+    Clock::time_point fitDeadline;
+    int aspectMode = 0;
 
     bool clipping = false;
     Clock::time_point clipStart;
@@ -308,6 +329,50 @@ void setPlayerMode(App& a, bool player) {
     }
 }
 
+bool fitWindow(App& a) {
+    if (!a.playerMode || a.fullscreen || IsZoomed(a.hwnd)) return false;
+    const double dw = a.mpv.getDouble("dwidth", 0.0);
+    const double dh = a.mpv.getDouble("dheight", 0.0);
+    if (dw < 16.0 || dh < 16.0) return false;
+
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    const double workW = static_cast<double>(mi.rcWork.right - mi.rcWork.left);
+    const double workH = static_cast<double>(mi.rcWork.bottom - mi.rcWork.top);
+
+    const double limit = std::min(workW * 0.9 / dw, workH * 0.9 / dh);
+    double scale = std::min(1.0, limit);
+    if (dw * scale < 640.0) scale = std::min(640.0 / dw, limit);
+    const int cw = std::max(320, static_cast<int>(dw * scale + 0.5));
+    const int ch = std::max(180, static_cast<int>(dh * scale + 0.5));
+
+    RECT r = {0, 0, cw, ch};
+    AdjustWindowRectEx(&r, static_cast<DWORD>(GetWindowLongPtrW(a.hwnd, GWL_STYLE)), FALSE,
+                       static_cast<DWORD>(GetWindowLongPtrW(a.hwnd, GWL_EXSTYLE)));
+    const int ww = r.right - r.left;
+    const int wh = r.bottom - r.top;
+    const int x = mi.rcWork.left + (static_cast<int>(workW) - ww) / 2;
+    const int y = mi.rcWork.top + (static_cast<int>(workH) - wh) / 2;
+    SetWindowPos(a.hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    return true;
+}
+
+void armFit(App& a) {
+    if (a.fitMode == 1 || (a.fitMode == 2 && !a.fittedOnce)) {
+        a.fitPending = true;
+        a.fitNotBefore = Clock::now() + std::chrono::milliseconds(400);
+        a.fitDeadline = Clock::now() + std::chrono::seconds(6);
+    }
+}
+
+void setAspect(App& a) {
+    if (!a.mpv.ready()) return;
+    const Aspect& s = kAspects[a.aspectMode];
+    a.mpv.commandv({"set", "keepaspect", s.stretch ? "no" : "yes"});
+    a.mpv.commandv({"set", "panscan", s.fill ? "1.0" : "0.0"});
+    a.mpv.commandv({"set", "video-aspect-override", s.ratio});
+}
+
 void openFile(App& a, const std::wstring& path) {
     if (!ensureMpv(a)) {
         SetWindowTextW(a.hwnd, L"Smiss Capture | Player unavailable (libmpv not found)");
@@ -317,6 +382,7 @@ void openFile(App& a, const std::wstring& path) {
     setPlayerMode(a, true);
     a.mpv.loadFile(path);
     addRecent(a, path);
+    armFit(a);
 }
 
 void openDialog(App& a) {
@@ -566,11 +632,21 @@ void drawMenuBar(App& a) {
             }
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Aspect ratio", pm)) {
+            for (int i = 0; i < kAspectCount; ++i) {
+                if (ImGui::MenuItem(kAspects[i].label, nullptr, a.aspectMode == i)) {
+                    a.aspectMode = i;
+                    setAspect(a);
+                }
+            }
+            ImGui::EndMenu();
+        }
         ImGui::EndMenu();
     }
 
     if (ImGui::BeginMenu("View")) {
         if (ImGui::MenuItem("Fullscreen", "F11", a.fullscreen)) a.pending = kFullscreen;
+        if (ImGui::MenuItem("Resize window to video", nullptr, false, a.playerMode && !a.fullscreen)) a.pending = kFitWindow;
         if (ImGui::MenuItem(a.playerMode ? "Switch to capture" : "Switch to player", "Tab")) a.pending = kTab;
         ImGui::Separator();
         if (ImGui::MenuItem("Settings...", "F1")) openSettings(a);
@@ -798,6 +874,13 @@ void drawSettings(App& a) {
                 if (ImGui::BeginTabItem("Player")) {
                     ImGui::Spacing();
                     ImGui::SetNextItemWidth(360.0f);
+                    if (ImGui::BeginCombo("When opening a video", kFitLabels[a.fitMode])) {
+                        for (int i = 0; i < 3; ++i) {
+                            if (ImGui::Selectable(kFitLabels[i], i == a.fitMode)) a.fitMode = i;
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SetNextItemWidth(360.0f);
                     if (ImGui::BeginCombo("Hardware decoding", s.hwdec.c_str())) {
                         for (const char* h : kHwdec) {
                             if (ImGui::Selectable(h, s.hwdec == h)) s.hwdec = h;
@@ -823,6 +906,7 @@ void drawSettings(App& a) {
             s.rangeMode = a.rangeMode;
             s.audioVolume = a.audioVol;
             saveSettings(s);
+            saveWindowFit(a.fitMode);
             a.saved = true;
         }
         ImGui::SameLine();
@@ -1028,6 +1112,7 @@ int runViewer(ViewerConfig& cfg) {
     app.rangeMode = cfg.settings.rangeMode;
     app.audioVol = cfg.settings.audioVolume;
     app.recent = loadRecent();
+    app.fitMode = loadWindowFit();
     app.lastGood.width = cfg.settings.width;
     app.lastGood.height = cfg.settings.height;
     app.lastGood.fps = cfg.settings.fps;
@@ -1051,7 +1136,10 @@ int runViewer(ViewerConfig& cfg) {
 
     if (cfg.startInPlayer) {
         setPlayerMode(app, true);
-        if (app.playerMode && !cfg.file.empty()) app.mpv.loadFile(cfg.file);
+        if (app.playerMode && !cfg.file.empty()) {
+            app.mpv.loadFile(cfg.file);
+            armFit(app);
+        }
     }
     if (!app.playerMode) {
         if (!startCapture(app)) {
@@ -1095,9 +1183,21 @@ int runViewer(ViewerConfig& cfg) {
         else if (p == kShot) takeScreenshot(app);
         else if (p == kApplyMode) applyCaptureMode(app);
         else if (p == kRestartAudio) restartAudio(app);
+        else if (p == kFitWindow) {
+            if (!fitWindow(app)) showToast(app, "Nothing to fit yet");
+        }
 
         if (app.playerMode) {
             app.mpv.pumpEvents();
+            if (app.fitPending) {
+                const auto tnow = Clock::now();
+                if (tnow > app.fitDeadline) {
+                    app.fitPending = false;
+                } else if (tnow >= app.fitNotBefore && fitWindow(app)) {
+                    app.fitPending = false;
+                    app.fittedOnce = true;
+                }
+            }
             app.renderer.drawExternalWithOverlay([&](ID3D11Texture2D* target) { app.mpv.render(target); });
             app.mpv.reportSwap();
         } else {

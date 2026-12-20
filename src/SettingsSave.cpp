@@ -73,3 +73,15 @@ void saveRecent(const std::vector<std::wstring>& files) {
         put(L"recent", key, v, p.c_str());
     }
 }
+
+int loadWindowFit() {
+    const std::wstring p = iniFilePath();
+    int v = static_cast<int>(GetPrivateProfileIntW(L"player", L"fit", 0, p.c_str()));
+    if (v < 0 || v > 2) v = 0;
+    return v;
+}
+
+void saveWindowFit(int mode) {
+    const std::wstring p = iniFilePath();
+    put(L"player", L"fit", std::to_wstring(mode), p.c_str());
+}

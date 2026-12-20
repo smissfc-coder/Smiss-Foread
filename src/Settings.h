@@ -35,3 +35,7 @@ void saveSettings(const Settings& s);
 // Recently opened files, stored in the [recent] section of settings.ini.
 std::vector<std::wstring> loadRecent();
 void saveRecent(const std::vector<std::wstring>& files);
+
+// Window behaviour when opening a video: 0 keep size, 1 fit to video, 2 fit once.
+int loadWindowFit();
+void saveWindowFit(int mode);
