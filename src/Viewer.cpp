@@ -4,9 +4,11 @@
 #include <windowsx.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -24,6 +26,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace {
 
 using Clock = std::chrono::steady_clock;
+namespace fs = std::filesystem;
 
 constexpr int kHideSeconds = 3;
 
@@ -40,7 +43,7 @@ const Preset kPresets[] = {
 const char* const kHwdec[] = {"auto-safe", "auto", "no", "d3d11va", "d3d11va-copy"};
 const char* const kRange[] = {"auto", "full", "limited"};
 
-enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord };
+enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord, kClip };
 
 struct App {
     ViewerConfig* cfg = nullptr;
@@ -67,6 +70,10 @@ struct App {
     int capFps = 0;
     int dispFps = 0;
     std::vector<std::wstring> audioDevices;
+
+    bool clipping = false;
+    Clock::time_point clipStart;
+    std::wstring clipPath;
 };
 
 App* g_app = nullptr;
@@ -134,6 +141,37 @@ void toggleRecord(App& a) {
     a.rec.start(a.cfg->settings.fps, a.cfg->settings.recordMbps, a.audio.running());
 }
 
+void stopClip(App& a) {
+    if (!a.clipping) return;
+    a.mpv.commandv({"set", "stream-record", ""});
+    a.clipping = false;
+}
+
+void toggleClip(App& a) {
+    if (a.clipping) {
+        stopClip(a);
+        return;
+    }
+    if (!a.playerMode || !a.mpv.ready()) return;
+
+    wchar_t vids[MAX_PATH] = {};
+    fs::path dir;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYVIDEO | CSIDL_FLAG_CREATE, nullptr, SHGFP_TYPE_CURRENT, vids))) dir = vids;
+    else dir = fs::temp_directory_path();
+    dir /= L"Smiss Captures";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t name[64];
+    swprintf(name, 64, L"Clip_%04d-%02d-%02d_%02d-%02d-%02d.mkv", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    a.clipPath = (dir / name).wstring();
+    a.mpv.commandv({"set", "stream-record", toUtf8(a.clipPath)});
+    a.clipping = true;
+    a.clipStart = Clock::now();
+}
+
 void setPlayerMode(App& a, bool player) {
     if (player == a.playerMode) return;
     if (player) {
@@ -144,6 +182,7 @@ void setPlayerMode(App& a, bool player) {
         stopCapture(a);
         a.playerMode = true;
     } else {
+        stopClip(a);
         a.mpv.command("set", "pause", "yes");
         if (!startCapture(a)) {
             SetWindowTextW(a.hwnd, L"Smiss Capture | Could not open capture device");
@@ -158,6 +197,7 @@ void openFile(App& a, const std::wstring& path) {
         SetWindowTextW(a.hwnd, L"Smiss Capture | Player unavailable (libmpv not found)");
         return;
     }
+    stopClip(a);
     setPlayerMode(a, true);
     a.mpv.loadFile(path);
 }
@@ -334,6 +374,16 @@ void drawBar(App& a) {
             ImGui::SameLine();
             if (ImGui::Button("Subtitles")) a.mpv.command("osd-auto", "cycle", "sub");
             ImGui::SameLine();
+            const ImVec4 clipRed(0.95f, 0.25f, 0.25f, 1.0f);
+            if (a.clipping) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.15f, 1.0f));
+            if (ImGui::Button(a.clipping ? "Stop clip" : "Save clip")) a.pending = kClip;
+            if (a.clipping) {
+                ImGui::PopStyleColor();
+                ImGui::SameLine();
+                const double secs = std::chrono::duration<double>(Clock::now() - a.clipStart).count();
+                ImGui::TextColored(clipRed, "CLIP %s", fmtTime(secs).c_str());
+            }
+            ImGui::SameLine();
             drawActions(a);
         } else {
             const ImVec4 red(0.95f, 0.25f, 0.25f, 1.0f);
@@ -432,6 +482,7 @@ void drawSettings(App& a) {
         ImGui::TextDisabled("Saved to Videos/Smiss Captures. F9 starts and stops.");
         const std::wstring lastPath = a.rec.path();
         if (!lastPath.empty()) ImGui::TextDisabled("Last file: %s", toUtf8(lastPath).c_str());
+        if (!a.clipPath.empty()) ImGui::TextDisabled("Last clip: %s", toUtf8(a.clipPath).c_str());
 
         ImGui::SeparatorText("Player");
         ImGui::SetNextItemWidth(380.0f);
@@ -479,7 +530,10 @@ void drawUi(App& a) {
 void onKey(App& a, WPARAM vk) {
     switch (vk) {
     case VK_F11: toggleFullscreen(a); return;
-    case VK_F9: toggleRecord(a); return;
+    case VK_F9:
+        if (a.playerMode) toggleClip(a);
+        else toggleRecord(a);
+        return;
     case VK_F1:
         if (a.showSettings) a.showSettings = false;
         else openSettings(a);
@@ -641,6 +695,7 @@ int runViewer(ViewerConfig& cfg) {
         else if (p == kFullscreen) toggleFullscreen(app);
         else if (p == kTab) setPlayerMode(app, !app.playerMode);
         else if (p == kRecord) toggleRecord(app);
+        else if (p == kClip) toggleClip(app);
 
         if (app.playerMode) {
             app.mpv.pumpEvents();
@@ -659,7 +714,7 @@ int runViewer(ViewerConfig& cfg) {
         if (now - lastTitle >= std::chrono::seconds(1)) {
             wchar_t title[260];
             if (app.playerMode) {
-                swprintf(title, 260, L"Smiss Capture  |  Player  |  display %d fps  |  F1 settings, F11 fullscreen", shown);
+                swprintf(title, 260, L"Smiss Capture  |  Player  |  display %d fps  |  F1 settings, F9 save clip, F11 fullscreen", shown);
             } else {
                 const wchar_t* range = app.rangeMode == 0 ? L"auto" : (app.rangeMode == 1 ? L"full" : L"limited");
                 wchar_t audioTxt[48];
@@ -681,6 +736,7 @@ int runViewer(ViewerConfig& cfg) {
 
     g_app = nullptr;
     app.renderer.setOverlay(nullptr);
+    stopClip(app);
     app.mpv.shutdown();
     stopCapture(app);
     cfg.queue->setTap(nullptr);
