@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "MpvPlayer.h"
 #include "Recorder.h"
 #include "Renderer.h"
+#include "Screenshot.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -43,7 +45,7 @@ const Preset kPresets[] = {
 const char* const kHwdec[] = {"auto-safe", "auto", "no", "d3d11va", "d3d11va-copy"};
 const char* const kRange[] = {"auto", "full", "limited"};
 
-enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord, kClip };
+enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord, kClip, kShot, kApplyMode };
 
 struct App {
     ViewerConfig* cfg = nullptr;
@@ -65,6 +67,7 @@ struct App {
     int lastX = -1;
     int lastY = -1;
     bool barHover = false;
+    bool cursorHidden = false;
     bool showSettings = false;
     bool saved = false;
     int capFps = 0;
@@ -74,6 +77,11 @@ struct App {
     bool clipping = false;
     Clock::time_point clipStart;
     std::wstring clipPath;
+
+    std::shared_ptr<Frame> lastFrame;
+    CaptureRequest lastGood;
+    std::string toast;
+    Clock::time_point toastUntil = Clock::now();
 };
 
 App* g_app = nullptr;
@@ -93,6 +101,11 @@ std::string fmtTime(double s) {
     if (t >= 3600) std::snprintf(b, sizeof(b), "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60);
     else std::snprintf(b, sizeof(b), "%02d:%02d", t / 60, t % 60);
     return b;
+}
+
+void showToast(App& a, const std::string& msg) {
+    a.toast = msg;
+    a.toastUntil = Clock::now() + std::chrono::milliseconds(3000);
 }
 
 bool ensureMpv(App& a) {
@@ -130,6 +143,36 @@ void stopCapture(App& a) {
     if (!a.captureOn) return;
     a.cfg->capture->stop();
     a.captureOn = false;
+}
+
+void applyCaptureMode(App& a) {
+    if (a.playerMode) {
+        showToast(a, "Switch to capture mode first");
+        return;
+    }
+    Settings& s = a.cfg->settings;
+    stopCapture(a);
+
+    CaptureRequest req;
+    req.width = s.width;
+    req.height = s.height;
+    req.fps = s.fps;
+    req.format = PixelFormat::YUY2;
+    a.cfg->capture->setRequest(req);
+    if (startCapture(a)) {
+        a.lastGood = req;
+        char b[96];
+        std::snprintf(b, sizeof(b), "Capture mode: %ux%u @ %d", s.width, s.height, s.fps);
+        showToast(a, b);
+        return;
+    }
+
+    s.width = a.lastGood.width;
+    s.height = a.lastGood.height;
+    s.fps = static_cast<int>(a.lastGood.fps + 0.5);
+    a.cfg->capture->setRequest(a.lastGood);
+    if (startCapture(a)) showToast(a, "The card does not offer that mode. Kept the previous one.");
+    else showToast(a, "Could not reopen the capture device");
 }
 
 void toggleRecord(App& a) {
@@ -170,6 +213,36 @@ void toggleClip(App& a) {
     a.mpv.commandv({"set", "stream-record", toUtf8(a.clipPath)});
     a.clipping = true;
     a.clipStart = Clock::now();
+}
+
+void takeScreenshot(App& a) {
+    wchar_t pics[MAX_PATH] = {};
+    fs::path dir;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYPICTURES | CSIDL_FLAG_CREATE, nullptr, SHGFP_TYPE_CURRENT, pics))) dir = pics;
+    else dir = fs::temp_directory_path();
+    dir /= L"Smiss Captures";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t name[64];
+    swprintf(name, 64, L"Screenshot_%04d-%02d-%02d_%02d-%02d-%02d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    const fs::path file = dir / name;
+
+    if (a.playerMode) {
+        if (!a.mpv.ready()) return;
+        a.mpv.commandv({"screenshot-to-file", toUtf8(file.wstring())});
+        showToast(a, "Screenshot saved: " + toUtf8(file.filename().wstring()));
+        return;
+    }
+    if (!a.lastFrame) {
+        showToast(a, "No frame to save yet");
+        return;
+    }
+    const bool full = (a.rangeMode == 0) ? a.lastFrame->fullRange : (a.rangeMode == 1);
+    if (saveFramePng(*a.lastFrame, full, file.wstring())) showToast(a, "Screenshot saved: " + toUtf8(file.filename().wstring()));
+    else showToast(a, "Could not save the screenshot");
 }
 
 void setPlayerMode(App& a, bool player) {
@@ -263,6 +336,7 @@ void initUi(App& a) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.FontGlobalScale = 1.25f;
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui::StyleColorsDark();
 
     ImGuiStyle& st = ImGui::GetStyle();
@@ -306,6 +380,8 @@ void drawActions(App& a) {
     if (ImGui::Button("Open")) a.pending = kOpen;
     ImGui::SameLine();
     if (ImGui::Button(a.playerMode ? "Capture" : "Player")) a.pending = kTab;
+    ImGui::SameLine();
+    if (ImGui::Button("Snap")) a.pending = kShot;
     ImGui::SameLine();
     if (ImGui::Button("Fullscreen")) a.pending = kFullscreen;
     ImGui::SameLine();
@@ -465,6 +541,7 @@ void drawSettings(App& a) {
             }
             ImGui::EndCombo();
         }
+        if (ImGui::Button("Apply capture mode now")) a.pending = kApplyMode;
         ImGui::SetNextItemWidth(380.0f);
         if (ImGui::BeginCombo("Color range", kRange[a.rangeMode])) {
             for (int i = 0; i < 3; ++i) {
@@ -480,6 +557,7 @@ void drawSettings(App& a) {
         ImGui::SetNextItemWidth(380.0f);
         ImGui::SliderInt("Video bitrate (Mbps)", &s.recordMbps, 5, 60);
         ImGui::TextDisabled("Saved to Videos/Smiss Captures. F9 starts and stops.");
+        ImGui::TextDisabled("Screenshots go to Pictures/Smiss Captures (F12).");
         const std::wstring lastPath = a.rec.path();
         if (!lastPath.empty()) ImGui::TextDisabled("Last file: %s", toUtf8(lastPath).c_str());
         if (!a.clipPath.empty()) ImGui::TextDisabled("Last clip: %s", toUtf8(a.clipPath).c_str());
@@ -495,7 +573,7 @@ void drawSettings(App& a) {
         ImGui::SetNextItemWidth(380.0f);
         ImGui::SliderInt("Start volume", &s.volume, 0, 130);
 
-        ImGui::TextDisabled("Capture mode and hardware decoding apply after restart.");
+        ImGui::TextDisabled("Hardware decoding applies after restart.");
         if (ImGui::Button("Save")) {
             s.rangeMode = a.rangeMode;
             s.audioVolume = a.audioVol;
@@ -513,15 +591,38 @@ void drawSettings(App& a) {
     if (!open) a.showSettings = false;
 }
 
+void drawToast(App& a) {
+    if (Clock::now() >= a.toastUntil || a.toast.empty()) return;
+    ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (ImGui::Begin("##toast", nullptr, flags)) ImGui::TextUnformatted(a.toast.c_str());
+    ImGui::End();
+}
+
+void updateCursor(App& a, bool hide) {
+    if (hide == a.cursorHidden) return;
+    a.cursorHidden = hide;
+    POINT pt;
+    if (!GetCursorPos(&pt) || WindowFromPoint(pt) != a.hwnd) return;
+    RECT rc;
+    GetClientRect(a.hwnd, &rc);
+    ScreenToClient(a.hwnd, &pt);
+    if (PtInRect(&rc, pt)) SetCursor(hide ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+}
+
 void drawUi(App& a) {
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
     bool recent = Clock::now() - a.lastMove < std::chrono::seconds(kHideSeconds);
-    if (recent || a.barHover || a.showSettings) drawBar(a);
+    bool visible = recent || a.barHover || a.showSettings;
+    if (visible) drawBar(a);
     else a.barHover = false;
     if (a.showSettings) drawSettings(a);
+    drawToast(a);
+    updateCursor(a, !visible);
 
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
@@ -530,6 +631,7 @@ void drawUi(App& a) {
 void onKey(App& a, WPARAM vk) {
     switch (vk) {
     case VK_F11: toggleFullscreen(a); return;
+    case VK_F12: takeScreenshot(a); return;
     case VK_F9:
         if (a.playerMode) toggleClip(a);
         else toggleRecord(a);
@@ -585,6 +687,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         if (a && wp != SIZE_MINIMIZED) a->renderer.resize(LOWORD(lp), HIWORD(lp));
         return 0;
+    case WM_SETCURSOR:
+        if (a && LOWORD(lp) == HTCLIENT) {
+            SetCursor(a->cursorHidden ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
+        }
+        break;
     case WM_KEYDOWN:
         if (a && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput)) onKey(*a, wp);
         return 0;
@@ -637,6 +745,10 @@ int runViewer(ViewerConfig& cfg) {
     app.cfg = &cfg;
     app.rangeMode = cfg.settings.rangeMode;
     app.audioVol = cfg.settings.audioVolume;
+    app.lastGood.width = cfg.settings.width;
+    app.lastGood.height = cfg.settings.height;
+    app.lastGood.fps = cfg.settings.fps;
+    app.lastGood.format = PixelFormat::YUY2;
 
     app.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Smiss Capture", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, cfg.settings.windowWidth, cfg.settings.windowHeight,
@@ -696,6 +808,8 @@ int runViewer(ViewerConfig& cfg) {
         else if (p == kTab) setPlayerMode(app, !app.playerMode);
         else if (p == kRecord) toggleRecord(app);
         else if (p == kClip) toggleClip(app);
+        else if (p == kShot) takeScreenshot(app);
+        else if (p == kApplyMode) applyCaptureMode(app);
 
         if (app.playerMode) {
             app.mpv.pumpEvents();
@@ -704,6 +818,7 @@ int runViewer(ViewerConfig& cfg) {
         } else {
             if (auto f = cfg.queue->take()) {
                 app.renderer.upload(*f);
+                app.lastFrame = f;
                 ++uploaded;
             }
             app.renderer.drawWithOverlay();
@@ -714,7 +829,7 @@ int runViewer(ViewerConfig& cfg) {
         if (now - lastTitle >= std::chrono::seconds(1)) {
             wchar_t title[260];
             if (app.playerMode) {
-                swprintf(title, 260, L"Smiss Capture  |  Player  |  display %d fps  |  F1 settings, F9 save clip, F11 fullscreen", shown);
+                swprintf(title, 260, L"Smiss Capture  |  Player  |  display %d fps  |  F1 settings, F9 save clip, F12 screenshot", shown);
             } else {
                 const wchar_t* range = app.rangeMode == 0 ? L"auto" : (app.rangeMode == 1 ? L"full" : L"limited");
                 wchar_t audioTxt[48];
@@ -722,7 +837,7 @@ int runViewer(ViewerConfig& cfg) {
                 else if (app.audio.muted()) swprintf(audioTxt, 48, L"muted");
                 else swprintf(audioTxt, 48, L"vol %d%%", app.audioVol);
                 const wchar_t* recTxt = app.rec.recording() ? L"[REC] " : L"";
-                swprintf(title, 260, L"%lsSmiss Capture  |  capture %d fps  |  display %d fps  |  range %ls  |  %ls  |  F1 settings, F9 record",
+                swprintf(title, 260, L"%lsSmiss Capture  |  capture %d fps  |  display %d fps  |  range %ls  |  %ls  |  F1 settings, F9 record, F12 screenshot",
                          recTxt, uploaded, shown, range, audioTxt);
             }
             SetWindowTextW(app.hwnd, title);

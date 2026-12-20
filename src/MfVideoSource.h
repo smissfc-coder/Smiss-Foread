@@ -28,6 +28,9 @@ public:
     bool start(FrameQueue& out) override;
     void stop() override;
 
+    // Changes the requested mode; takes effect on the next open(). Call while stopped.
+    void setRequest(const CaptureRequest& r) { req_ = r; }
+
     uint64_t framesCaptured() const { return count_.load(); }
     const std::wstring& deviceName() const { return name_; }
 
