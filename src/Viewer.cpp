@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -32,6 +33,9 @@ namespace fs = std::filesystem;
 
 constexpr int kHideSeconds = 3;
 
+const ImVec4 kAccent(0.25f, 0.52f, 0.96f, 1.0f);
+const ImVec4 kRed(0.86f, 0.22f, 0.22f, 1.0f);
+
 struct Preset {
     int w;
     int h;
@@ -42,10 +46,35 @@ const Preset kPresets[] = {
     {1920, 1080, 60, "1920x1080 @ 60"}, {1920, 1080, 30, "1920x1080 @ 30"}, {1280, 720, 60, "1280x720 @ 60"},
     {1280, 720, 30, "1280x720 @ 30"},   {2560, 1440, 30, "2560x1440 @ 30"}, {3840, 2160, 30, "3840x2160 @ 30"},
 };
+const int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
 const char* const kHwdec[] = {"auto-safe", "auto", "no", "d3d11va", "d3d11va-copy"};
 const char* const kRange[] = {"auto", "full", "limited"};
 
-enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord, kClip, kShot, kApplyMode };
+struct Shortcut {
+    const char* keys;
+    const char* what;
+};
+const Shortcut kShortcuts[] = {
+    {"Tab", "Switch between capture and player"},
+    {"O", "Open a file"},
+    {"F1", "Settings"},
+    {"F9", "Start or stop recording (capture) / save clip (player)"},
+    {"F11 or double-click", "Fullscreen"},
+    {"F12", "Screenshot"},
+    {"Esc", "Close a window, leave fullscreen, or quit"},
+    {"Mouse wheel, Up, Down", "Volume"},
+    {"R (capture)", "Cycle color range"},
+    {"M", "Mute"},
+    {"Space (player)", "Play or pause"},
+    {"Left, Right (player)", "Seek 5 seconds"},
+    {"Page Up, Page Down (player)", "Seek 60 seconds"},
+    {"A, S (player)", "Next audio track, next subtitle track"},
+    {"[ and ] (player)", "Slower, faster"},
+    {"Backspace (player)", "Reset speed"},
+};
+const double kSpeeds[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
+
+enum Pending { kNone = 0, kOpen, kFullscreen, kTab, kRecord, kClip, kShot, kApplyMode, kOpenRecent, kRestartAudio };
 
 struct App {
     ViewerConfig* cfg = nullptr;
@@ -63,16 +92,23 @@ struct App {
     LONG_PTR prevStyle = 0;
 
     Pending pending = kNone;
+    std::wstring pendingFile;
     Clock::time_point lastMove = Clock::now() - std::chrono::hours(1);
     int lastX = -1;
     int lastY = -1;
     bool barHover = false;
+    bool menuHover = false;
+    bool menuOpen = false;
     bool cursorHidden = false;
     bool showSettings = false;
+    bool showHelp = false;
+    bool showAbout = false;
     bool saved = false;
     int capFps = 0;
     int dispFps = 0;
     std::vector<std::wstring> audioDevices;
+    bool audioListed = false;
+    std::vector<std::wstring> recent;
 
     bool clipping = false;
     Clock::time_point clipStart;
@@ -108,6 +144,13 @@ void showToast(App& a, const std::string& msg) {
     a.toastUntil = Clock::now() + std::chrono::milliseconds(3000);
 }
 
+void addRecent(App& a, const std::wstring& path) {
+    a.recent.erase(std::remove(a.recent.begin(), a.recent.end(), path), a.recent.end());
+    a.recent.insert(a.recent.begin(), path);
+    if (a.recent.size() > 8) a.recent.resize(8);
+    saveRecent(a.recent);
+}
+
 bool ensureMpv(App& a) {
     if (a.mpv.ready()) return true;
     return a.mpv.init(a.renderer.device(), a.cfg->settings.volume, a.cfg->settings.hwdec);
@@ -118,7 +161,7 @@ bool startAudio(App& a) {
     std::wstring hint = a.cfg->settings.audioDevice.empty() ? a.cfg->capture->deviceName() : a.cfg->settings.audioDevice;
     a.audio.setVolume(a.audioVol);
     if (!a.audio.start(hint)) {
-        std::fprintf(stderr, "No capture audio device matched. Pick one in the settings screen (F1).\n");
+        std::fprintf(stderr, "No capture audio device matched. Pick one in the Audio menu or settings (F1).\n");
         return false;
     }
     return true;
@@ -273,6 +316,7 @@ void openFile(App& a, const std::wstring& path) {
     stopClip(a);
     setPlayerMode(a, true);
     a.mpv.loadFile(path);
+    addRecent(a, path);
 }
 
 void openDialog(App& a) {
@@ -323,10 +367,19 @@ void cycleRange(App& a) {
     a.renderer.setRangeOverride(a.rangeMode);
 }
 
-void openSettings(App& a) {
+void refreshAudioDevices(App& a) {
     a.audioDevices = AudioPassthrough::listCaptureDevices();
+    a.audioListed = true;
+}
+
+void openSettings(App& a) {
+    refreshAudioDevices(a);
     a.saved = false;
     a.showSettings = true;
+}
+
+ImVec4 scaled(const ImVec4& c, float k) {
+    return ImVec4(std::min(c.x * k, 1.0f), std::min(c.y * k, 1.0f), std::min(c.z * k, 1.0f), c.w);
 }
 
 void initUi(App& a) {
@@ -335,36 +388,58 @@ void initUi(App& a) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.FontGlobalScale = 1.25f;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-    ImGui::StyleColorsDark();
 
+    ImFont* font = io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/segoeui.ttf", 19.0f);
+    io.FontGlobalScale = font ? 1.0f : 1.4f;
+
+    ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
-    st.WindowRounding = 0.0f;
-    st.FrameRounding = 4.0f;
-    st.GrabRounding = 4.0f;
+    st.WindowRounding = 8.0f;
+    st.ChildRounding = 6.0f;
+    st.PopupRounding = 8.0f;
+    st.FrameRounding = 7.0f;
+    st.GrabRounding = 7.0f;
+    st.TabRounding = 7.0f;
+    st.ScrollbarRounding = 8.0f;
     st.WindowBorderSize = 0.0f;
     st.PopupBorderSize = 1.0f;
-    st.WindowPadding = ImVec2(12.0f, 10.0f);
-    st.ItemSpacing = ImVec2(8.0f, 8.0f);
+    st.FrameBorderSize = 0.0f;
+    st.WindowPadding = ImVec2(14.0f, 12.0f);
+    st.FramePadding = ImVec2(12.0f, 7.0f);
+    st.ItemSpacing = ImVec2(10.0f, 9.0f);
+    st.ItemInnerSpacing = ImVec2(8.0f, 6.0f);
+    st.GrabMinSize = 14.0f;
 
+    const ImVec4 bg(0.07f, 0.08f, 0.10f, 1.0f);
+    const ImVec4 panel(0.10f, 0.11f, 0.14f, 1.0f);
+    const ImVec4 field(0.15f, 0.17f, 0.22f, 1.0f);
+    const ImVec4 btn(0.18f, 0.21f, 0.28f, 1.0f);
     ImVec4* c = st.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.09f, 0.10f, 0.13f, 1.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.12f, 0.13f, 0.17f, 1.0f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.12f, 0.14f, 0.20f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.16f, 0.20f, 0.32f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.17f, 0.19f, 0.25f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.22f, 0.25f, 0.33f, 1.0f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.26f, 0.30f, 0.40f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.20f, 0.28f, 0.46f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.28f, 0.39f, 0.64f, 1.0f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.15f, 0.22f, 0.38f, 1.0f);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.38f, 0.58f, 0.98f, 1.0f);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.55f, 0.72f, 1.0f, 1.0f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.45f, 0.65f, 1.0f, 1.0f);
-    c[ImGuiCol_Header] = ImVec4(0.20f, 0.28f, 0.46f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.28f, 0.39f, 0.64f, 1.0f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.15f, 0.22f, 0.38f, 1.0f);
+    c[ImGuiCol_WindowBg] = bg;
+    c[ImGuiCol_ChildBg] = panel;
+    c[ImGuiCol_PopupBg] = panel;
+    c[ImGuiCol_Border] = ImVec4(0.22f, 0.25f, 0.32f, 1.0f);
+    c[ImGuiCol_MenuBarBg] = panel;
+    c[ImGuiCol_TitleBg] = panel;
+    c[ImGuiCol_TitleBgActive] = panel;
+    c[ImGuiCol_FrameBg] = field;
+    c[ImGuiCol_FrameBgHovered] = scaled(field, 1.25f);
+    c[ImGuiCol_FrameBgActive] = scaled(field, 1.45f);
+    c[ImGuiCol_Button] = btn;
+    c[ImGuiCol_ButtonHovered] = scaled(btn, 1.3f);
+    c[ImGuiCol_ButtonActive] = kAccent;
+    c[ImGuiCol_SliderGrab] = kAccent;
+    c[ImGuiCol_SliderGrabActive] = scaled(kAccent, 1.2f);
+    c[ImGuiCol_CheckMark] = kAccent;
+    c[ImGuiCol_Header] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.35f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.55f);
+    c[ImGuiCol_HeaderActive] = ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.75f);
+    c[ImGuiCol_Separator] = ImVec4(0.22f, 0.25f, 0.32f, 1.0f);
+    c[ImGuiCol_Tab] = panel;
+    c[ImGuiCol_TabHovered] = scaled(kAccent, 0.9f);
+    c[ImGuiCol_TabSelected] = kAccent;
+    c[ImGuiCol_TextDisabled] = ImVec4(0.55f, 0.58f, 0.65f, 1.0f);
 
     ImGui_ImplWin32_Init(a.hwnd);
     ImGui_ImplDX11_Init(a.renderer.device(), a.renderer.context());
@@ -376,29 +451,147 @@ void shutdownUi() {
     ImGui::DestroyContext();
 }
 
-void drawActions(App& a) {
-    if (ImGui::Button("Open")) a.pending = kOpen;
-    ImGui::SameLine();
-    if (ImGui::Button(a.playerMode ? "Capture" : "Player")) a.pending = kTab;
-    ImGui::SameLine();
-    if (ImGui::Button("Snap")) a.pending = kShot;
-    ImGui::SameLine();
-    if (ImGui::Button("Fullscreen")) a.pending = kFullscreen;
-    ImGui::SameLine();
-    if (ImGui::Button("Settings")) {
-        if (a.showSettings) a.showSettings = false;
-        else openSettings(a);
-    }
+bool pill(const char* label, const ImVec4& col) {
+    ImGui::PushStyleColor(ImGuiCol_Button, col);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, scaled(col, 1.18f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, scaled(col, 0.8f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 20.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(24.0f, ImGui::GetStyle().FramePadding.y));
+    const bool r = ImGui::Button(label);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
+    return r;
 }
 
-void drawBar(App& a) {
+float buttonWidth(const char* label) {
+    return ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+}
+
+void alignRight(float width) {
     ImGuiIO& io = ImGui::GetIO();
     ImGuiStyle& st = ImGui::GetStyle();
-    const float rows = a.playerMode ? 3.0f : 2.0f;
-    const float h = ImGui::GetFrameHeightWithSpacing() * rows + st.WindowPadding.y * 2.0f;
-    ImGui::SetNextWindowPos(ImVec2(0.0f, io.DisplaySize.y - h));
-    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, h));
+    const float after = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x;
+    const float wanted = io.DisplaySize.x - st.WindowPadding.x - width;
+    ImGui::SameLine(std::max(after, wanted));
+}
+
+void drawMenuBar(App& a) {
+    Settings& s = a.cfg->settings;
+    if (!ImGui::BeginMainMenuBar()) return;
+    a.menuHover = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+
+    if (ImGui::BeginMenu("File")) {
+        if (ImGui::MenuItem("Open...", "O")) a.pending = kOpen;
+        if (ImGui::BeginMenu("Open recent", !a.recent.empty())) {
+            for (size_t i = 0; i < a.recent.size(); ++i) {
+                const std::string name = toUtf8(fs::path(a.recent[i]).filename().wstring());
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::MenuItem(name.c_str())) {
+                    a.pendingFile = a.recent[i];
+                    a.pending = kOpenRecent;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Screenshot", "F12")) a.pending = kShot;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Exit", "Esc")) PostMessageW(a.hwnd, WM_CLOSE, 0, 0);
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Capture")) {
+        if (ImGui::MenuItem(a.rec.recording() ? "Stop recording" : "Start recording", "F9", false, !a.playerMode)) a.pending = kRecord;
+        if (ImGui::BeginMenu("Mode")) {
+            for (int i = 0; i < kPresetCount; ++i) {
+                const bool sel = static_cast<int>(s.width) == kPresets[i].w && static_cast<int>(s.height) == kPresets[i].h && s.fps == kPresets[i].fps;
+                if (ImGui::MenuItem(kPresets[i].label, nullptr, sel)) {
+                    s.width = static_cast<uint32_t>(kPresets[i].w);
+                    s.height = static_cast<uint32_t>(kPresets[i].h);
+                    s.fps = kPresets[i].fps;
+                    a.pending = kApplyMode;
+                }
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Range")) {
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::MenuItem(kRange[i], nullptr, a.rangeMode == i)) {
+                    a.rangeMode = i;
+                    a.renderer.setRangeOverride(i);
+                }
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Audio")) {
+            if (!a.audioListed) refreshAudioDevices(a);
+            if (ImGui::MenuItem("Pass audio to speakers", nullptr, s.audioEnabled)) {
+                s.audioEnabled = !s.audioEnabled;
+                a.pending = kRestartAudio;
+            }
+            const bool muted = a.audio.muted();
+            if (ImGui::MenuItem("Mute", "M", muted)) a.audio.setMuted(!muted);
+            ImGui::Separator();
+            ImGui::TextDisabled("Device");
+            if (ImGui::MenuItem("Auto (match video device)", nullptr, s.audioDevice.empty())) {
+                s.audioDevice.clear();
+                a.pending = kRestartAudio;
+            }
+            for (size_t i = 0; i < a.audioDevices.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::MenuItem(toUtf8(a.audioDevices[i]).c_str(), nullptr, a.audioDevices[i] == s.audioDevice)) {
+                    s.audioDevice = a.audioDevices[i];
+                    a.pending = kRestartAudio;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Player")) {
+        const bool pm = a.playerMode;
+        if (ImGui::MenuItem(a.clipping ? "Stop clip" : "Save clip", "F9", false, pm)) a.pending = kClip;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Next audio track", "A", false, pm)) a.mpv.command("osd-auto", "cycle", "audio");
+        if (ImGui::MenuItem("Next subtitle track", "S", false, pm)) a.mpv.command("osd-auto", "cycle", "sub");
+        if (ImGui::BeginMenu("Speed", pm)) {
+            const double cur = a.mpv.getDouble("speed", 1.0);
+            for (double v : kSpeeds) {
+                char label[16];
+                std::snprintf(label, sizeof(label), "%.2fx", v);
+                if (ImGui::MenuItem(label, nullptr, std::abs(cur - v) < 0.01)) a.mpv.commandv({"set", "speed", std::to_string(v)});
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("View")) {
+        if (ImGui::MenuItem("Fullscreen", "F11", a.fullscreen)) a.pending = kFullscreen;
+        if (ImGui::MenuItem(a.playerMode ? "Switch to capture" : "Switch to player", "Tab")) a.pending = kTab;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Settings...", "F1")) openSettings(a);
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Help")) {
+        if (ImGui::MenuItem("Keyboard shortcuts")) a.showHelp = true;
+        if (ImGui::MenuItem("About")) a.showAbout = true;
+        ImGui::EndMenu();
+    }
+    ImGui::EndMainMenuBar();
+}
+
+void drawBottomBar(App& a) {
+    ImGuiIO& io = ImGui::GetIO();
+    ImGuiStyle& st = ImGui::GetStyle();
+    ImGui::SetNextWindowPos(ImVec2(0.0f, io.DisplaySize.y), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, 0.0f));
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
 
     if (ImGui::Begin("##bar", nullptr, flags)) {
         a.barHover = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
@@ -406,27 +599,37 @@ void drawBar(App& a) {
         if (a.playerMode) {
             static bool dragging = false;
             static float dragPos = 0.0f;
-            double pos = a.mpv.getDouble("time-pos", 0.0);
-            double dur = a.mpv.getDouble("duration", 0.0);
-            std::string t = fmtTime(dragging ? dragPos : pos) + " / " + fmtTime(dur);
-            float tw = ImGui::CalcTextSize(t.c_str()).x + st.ItemSpacing.x;
+            const double pos = a.mpv.getDouble("time-pos", 0.0);
+            const double dur = a.mpv.getDouble("duration", 0.0);
+            const std::string t = fmtTime(dragging ? dragPos : pos) + " / " + fmtTime(dur);
+            const float tw = ImGui::CalcTextSize(t.c_str()).x + st.ItemSpacing.x;
             float cur = dragging ? dragPos : static_cast<float>(pos);
-            float maxv = dur > 1.0 ? static_cast<float>(dur) : 1.0f;
+            const float maxv = dur > 1.0 ? static_cast<float>(dur) : 1.0f;
+
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st.FramePadding.x, 7.0f));
             ImGui::SetNextItemWidth(io.DisplaySize.x - st.WindowPadding.x * 2.0f - tw);
             if (ImGui::SliderFloat("##seek", &cur, 0.0f, maxv, "")) {
                 dragging = true;
                 dragPos = cur;
             }
+            const bool seekHovered = ImGui::IsItemHovered();
+            const ImVec2 mn = ImGui::GetItemRectMin();
+            const ImVec2 mx = ImGui::GetItemRectMax();
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 a.mpv.commandv({"seek", std::to_string(cur), "absolute"});
                 dragging = false;
             }
+            ImGui::PopStyleVar();
+            if (seekHovered && dur > 1.0 && mx.x > mn.x) {
+                const float f = std::clamp((io.MousePos.x - mn.x) / (mx.x - mn.x), 0.0f, 1.0f);
+                ImGui::SetTooltip("%s", fmtTime(f * dur).c_str());
+            }
             ImGui::SameLine();
             ImGui::TextUnformatted(t.c_str());
 
-            bool paused = a.mpv.getFlag("pause", false);
-            bool muted = a.mpv.getFlag("mute", false);
-            if (ImGui::Button(paused ? "Play" : "Pause")) a.mpv.command("cycle", "pause");
+            const bool paused = a.mpv.getFlag("pause", false);
+            const bool muted = a.mpv.getFlag("mute", false);
+            if (pill(paused ? "Play" : "Pause", kAccent)) a.mpv.command("cycle", "pause");
             ImGui::SameLine();
             if (ImGui::Button("-10s")) a.mpv.command("seek", "-10");
             ImGui::SameLine();
@@ -435,7 +638,7 @@ void drawBar(App& a) {
             if (ImGui::Button(muted ? "Unmute" : "Mute")) a.mpv.command("cycle", "mute");
             ImGui::SameLine();
             int vol = static_cast<int>(a.mpv.getDouble("volume", 100.0) + 0.5);
-            ImGui::SetNextItemWidth(140.0f);
+            ImGui::SetNextItemWidth(130.0f);
             if (ImGui::SliderInt("##vol", &vol, 0, 130, "vol %d%%")) a.mpv.commandv({"set", "volume", std::to_string(vol)});
             ImGui::SameLine();
             char sp[24];
@@ -446,43 +649,39 @@ void drawBar(App& a) {
             ImGui::SameLine();
             if (ImGui::Button("+")) a.mpv.command("add", "speed", "0.25");
 
-            if (ImGui::Button("Audio track")) a.mpv.command("osd-auto", "cycle", "audio");
-            ImGui::SameLine();
-            if (ImGui::Button("Subtitles")) a.mpv.command("osd-auto", "cycle", "sub");
-            ImGui::SameLine();
-            const ImVec4 clipRed(0.95f, 0.25f, 0.25f, 1.0f);
-            if (a.clipping) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.15f, 1.0f));
-            if (ImGui::Button(a.clipping ? "Stop clip" : "Save clip")) a.pending = kClip;
+            std::string clipLabel = "Save clip###clip";
             if (a.clipping) {
-                ImGui::PopStyleColor();
-                ImGui::SameLine();
                 const double secs = std::chrono::duration<double>(Clock::now() - a.clipStart).count();
-                ImGui::TextColored(clipRed, "CLIP %s", fmtTime(secs).c_str());
+                clipLabel = "Stop clip " + fmtTime(secs) + "###clip";
             }
+            const float rw = buttonWidth("Snap") + buttonWidth(clipLabel.c_str()) + buttonWidth("Fullscreen") + st.ItemSpacing.x * 2.0f;
+            alignRight(rw);
+            if (ImGui::Button("Snap")) a.pending = kShot;
             ImGui::SameLine();
-            drawActions(a);
+            if (a.clipping) ImGui::PushStyleColor(ImGuiCol_Button, kRed);
+            if (ImGui::Button(clipLabel.c_str())) a.pending = kClip;
+            if (a.clipping) ImGui::PopStyleColor();
+            ImGui::SameLine();
+            if (ImGui::Button("Fullscreen")) a.pending = kFullscreen;
         } else {
-            const ImVec4 red(0.95f, 0.25f, 0.25f, 1.0f);
             const bool recNow = a.rec.recording();
-            if (recNow) ImGui::TextColored(red, "REC %s", fmtTime(a.rec.elapsedSeconds()).c_str());
-            else ImGui::TextUnformatted("Capture");
+            if (recNow) ImGui::TextColored(kRed, "REC %s", fmtTime(a.rec.elapsedSeconds()).c_str());
+            else ImGui::TextColored(kAccent, "LIVE");
             ImGui::SameLine();
             const char* audioTxt = !a.audio.running() ? "no audio" : (a.audio.muted() ? "muted" : "audio on");
-            ImGui::Text("|  %d fps in  |  %d fps shown  |  %s", a.capFps, a.dispFps, audioTxt);
-            ImGui::SameLine();
-            if (recNow) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.15f, 1.0f));
-            if (ImGui::Button(recNow ? "Stop recording" : "Record")) a.pending = kRecord;
-            if (recNow) ImGui::PopStyleColor();
+            ImGui::TextDisabled("%d fps in   |   %d fps shown   |   range %s   |   %s", a.capFps, a.dispFps, kRange[a.rangeMode], audioTxt);
             const std::wstring recStatus = a.rec.status();
             if (!recNow && !recStatus.empty()) {
                 ImGui::SameLine();
-                ImGui::TextColored(red, "%s", toUtf8(recStatus).c_str());
+                ImGui::TextColored(kRed, "%s", toUtf8(recStatus).c_str());
             }
 
+            if (pill(recNow ? "Stop recording" : "Record", recNow ? kRed : kAccent)) a.pending = kRecord;
+            ImGui::SameLine();
             if (ImGui::Button(a.audio.muted() ? "Unmute" : "Mute")) a.audio.setMuted(!a.audio.muted());
             ImGui::SameLine();
             int v = a.audioVol;
-            ImGui::SetNextItemWidth(140.0f);
+            ImGui::SetNextItemWidth(150.0f);
             if (ImGui::SliderInt("##avol", &v, 0, 100, "vol %d%%")) {
                 a.audioVol = v;
                 a.audio.setVolume(v);
@@ -491,89 +690,135 @@ void drawBar(App& a) {
             char rb[32];
             std::snprintf(rb, sizeof(rb), "Range: %s", kRange[a.rangeMode]);
             if (ImGui::Button(rb)) cycleRange(a);
+
+            const float rw = buttonWidth("Snap") + buttonWidth("Fullscreen") + st.ItemSpacing.x;
+            alignRight(rw);
+            if (ImGui::Button("Snap")) a.pending = kShot;
             ImGui::SameLine();
-            drawActions(a);
+            if (ImGui::Button("Fullscreen")) a.pending = kFullscreen;
         }
     }
     ImGui::End();
+    ImGui::PopStyleVar();
+}
+
+void drawShortcutTable() {
+    if (ImGui::BeginTable("shortcuts", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
+        ImGui::TableSetupColumn("Keys", ImGuiTableColumnFlags_WidthFixed, 260.0f);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+        for (const Shortcut& sc : kShortcuts) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextColored(kAccent, "%s", sc.keys);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(sc.what);
+        }
+        ImGui::EndTable();
+    }
 }
 
 void drawSettings(App& a) {
     ImGuiIO& io = ImGui::GetIO();
     Settings& s = a.cfg->settings;
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(640.0f, 470.0f), ImGuiCond_Appearing);
     bool open = true;
-    if (ImGui::Begin("Settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::SeparatorText("Audio");
-        ImGui::Checkbox("Pass capture audio to speakers", &s.audioEnabled);
-
-        std::string preview = s.audioDevice.empty() ? std::string("Auto (match video device)") : toUtf8(s.audioDevice);
-        ImGui::SetNextItemWidth(380.0f);
-        if (ImGui::BeginCombo("Audio device", preview.c_str())) {
-            if (ImGui::Selectable("Auto (match video device)", s.audioDevice.empty())) s.audioDevice.clear();
-            for (size_t i = 0; i < a.audioDevices.size(); ++i) {
-                std::string n = toUtf8(a.audioDevices[i]);
-                ImGui::PushID(static_cast<int>(i));
-                if (ImGui::Selectable(n.c_str(), a.audioDevices[i] == s.audioDevice)) s.audioDevice = a.audioDevices[i];
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SetNextItemWidth(380.0f);
-        if (ImGui::SliderInt("Audio volume", &a.audioVol, 0, 100)) a.audio.setVolume(a.audioVol);
-        if (ImGui::Button("Apply audio now")) restartAudio(a);
-
-        ImGui::SeparatorText("Capture");
-        int cur = -1;
-        for (int i = 0; i < static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0])); ++i) {
-            if (static_cast<int>(s.width) == kPresets[i].w && static_cast<int>(s.height) == kPresets[i].h && s.fps == kPresets[i].fps) cur = i;
-        }
-        char custom[64];
-        std::snprintf(custom, sizeof(custom), "%ux%u @ %d", s.width, s.height, s.fps);
-        ImGui::SetNextItemWidth(380.0f);
-        if (ImGui::BeginCombo("Mode (YUY2)", cur >= 0 ? kPresets[cur].label : custom)) {
-            for (int i = 0; i < static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0])); ++i) {
-                if (ImGui::Selectable(kPresets[i].label, i == cur)) {
-                    s.width = static_cast<uint32_t>(kPresets[i].w);
-                    s.height = static_cast<uint32_t>(kPresets[i].h);
-                    s.fps = kPresets[i].fps;
+    if (ImGui::Begin("Settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+        const float footer = ImGui::GetFrameHeightWithSpacing() + 8.0f;
+        if (ImGui::BeginChild("##tabs", ImVec2(0.0f, -footer), false)) {
+            if (ImGui::BeginTabBar("settingsTabs")) {
+                if (ImGui::BeginTabItem("General")) {
+                    ImGui::Spacing();
+                    ImGui::Checkbox("Start in fullscreen", &s.fullscreen);
+                    ImGui::TextDisabled("Settings are stored in settings.ini next to the program.");
+                    ImGui::EndTabItem();
                 }
-            }
-            ImGui::EndCombo();
-        }
-        if (ImGui::Button("Apply capture mode now")) a.pending = kApplyMode;
-        ImGui::SetNextItemWidth(380.0f);
-        if (ImGui::BeginCombo("Color range", kRange[a.rangeMode])) {
-            for (int i = 0; i < 3; ++i) {
-                if (ImGui::Selectable(kRange[i], i == a.rangeMode)) {
-                    a.rangeMode = i;
-                    a.renderer.setRangeOverride(i);
+                if (ImGui::BeginTabItem("Capture")) {
+                    ImGui::Spacing();
+                    int cur = -1;
+                    for (int i = 0; i < kPresetCount; ++i) {
+                        if (static_cast<int>(s.width) == kPresets[i].w && static_cast<int>(s.height) == kPresets[i].h && s.fps == kPresets[i].fps) cur = i;
+                    }
+                    char custom[64];
+                    std::snprintf(custom, sizeof(custom), "%ux%u @ %d", s.width, s.height, s.fps);
+                    ImGui::SetNextItemWidth(360.0f);
+                    if (ImGui::BeginCombo("Mode (YUY2)", cur >= 0 ? kPresets[cur].label : custom)) {
+                        for (int i = 0; i < kPresetCount; ++i) {
+                            if (ImGui::Selectable(kPresets[i].label, i == cur)) {
+                                s.width = static_cast<uint32_t>(kPresets[i].w);
+                                s.height = static_cast<uint32_t>(kPresets[i].h);
+                                s.fps = kPresets[i].fps;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::Button("Apply capture mode now")) a.pending = kApplyMode;
+                    ImGui::SetNextItemWidth(360.0f);
+                    if (ImGui::BeginCombo("Color range", kRange[a.rangeMode])) {
+                        for (int i = 0; i < 3; ++i) {
+                            if (ImGui::Selectable(kRange[i], i == a.rangeMode)) {
+                                a.rangeMode = i;
+                                a.renderer.setRangeOverride(i);
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::EndTabItem();
                 }
+                if (ImGui::BeginTabItem("Audio")) {
+                    ImGui::Spacing();
+                    ImGui::Checkbox("Pass capture audio to speakers", &s.audioEnabled);
+                    const std::string preview = s.audioDevice.empty() ? std::string("Auto (match video device)") : toUtf8(s.audioDevice);
+                    ImGui::SetNextItemWidth(400.0f);
+                    if (ImGui::BeginCombo("Audio device", preview.c_str())) {
+                        if (ImGui::Selectable("Auto (match video device)", s.audioDevice.empty())) s.audioDevice.clear();
+                        for (size_t i = 0; i < a.audioDevices.size(); ++i) {
+                            ImGui::PushID(static_cast<int>(i));
+                            if (ImGui::Selectable(toUtf8(a.audioDevices[i]).c_str(), a.audioDevices[i] == s.audioDevice)) s.audioDevice = a.audioDevices[i];
+                            ImGui::PopID();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SetNextItemWidth(400.0f);
+                    if (ImGui::SliderInt("Audio volume", &a.audioVol, 0, 100)) a.audio.setVolume(a.audioVol);
+                    if (ImGui::Button("Apply audio now")) a.pending = kRestartAudio;
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Recording")) {
+                    ImGui::Spacing();
+                    ImGui::SetNextItemWidth(400.0f);
+                    ImGui::SliderInt("Video bitrate (Mbps)", &s.recordMbps, 5, 60);
+                    ImGui::TextDisabled("Recordings and clips: Videos/Smiss Captures");
+                    ImGui::TextDisabled("Screenshots: Pictures/Smiss Captures");
+                    const std::wstring lastPath = a.rec.path();
+                    if (!lastPath.empty()) ImGui::TextDisabled("Last recording: %s", toUtf8(lastPath).c_str());
+                    if (!a.clipPath.empty()) ImGui::TextDisabled("Last clip: %s", toUtf8(a.clipPath).c_str());
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Player")) {
+                    ImGui::Spacing();
+                    ImGui::SetNextItemWidth(360.0f);
+                    if (ImGui::BeginCombo("Hardware decoding", s.hwdec.c_str())) {
+                        for (const char* h : kHwdec) {
+                            if (ImGui::Selectable(h, s.hwdec == h)) s.hwdec = h;
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SetNextItemWidth(360.0f);
+                    ImGui::SliderInt("Start volume", &s.volume, 0, 130);
+                    ImGui::TextDisabled("Hardware decoding and start volume apply after restart.");
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Shortcuts")) {
+                    ImGui::Spacing();
+                    drawShortcutTable();
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
             }
-            ImGui::EndCombo();
         }
+        ImGui::EndChild();
 
-        ImGui::SeparatorText("Recording");
-        ImGui::SetNextItemWidth(380.0f);
-        ImGui::SliderInt("Video bitrate (Mbps)", &s.recordMbps, 5, 60);
-        ImGui::TextDisabled("Saved to Videos/Smiss Captures. F9 starts and stops.");
-        ImGui::TextDisabled("Screenshots go to Pictures/Smiss Captures (F12).");
-        const std::wstring lastPath = a.rec.path();
-        if (!lastPath.empty()) ImGui::TextDisabled("Last file: %s", toUtf8(lastPath).c_str());
-        if (!a.clipPath.empty()) ImGui::TextDisabled("Last clip: %s", toUtf8(a.clipPath).c_str());
-
-        ImGui::SeparatorText("Player");
-        ImGui::SetNextItemWidth(380.0f);
-        if (ImGui::BeginCombo("Hardware decoding", s.hwdec.c_str())) {
-            for (const char* h : kHwdec) {
-                if (ImGui::Selectable(h, s.hwdec == h)) s.hwdec = h;
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SetNextItemWidth(380.0f);
-        ImGui::SliderInt("Start volume", &s.volume, 0, 130);
-
-        ImGui::TextDisabled("Hardware decoding applies after restart.");
         if (ImGui::Button("Save")) {
             s.rangeMode = a.rangeMode;
             s.audioVolume = a.audioVol;
@@ -584,16 +829,41 @@ void drawSettings(App& a) {
         if (ImGui::Button("Close")) open = false;
         if (a.saved) {
             ImGui::SameLine();
-            ImGui::TextUnformatted("Saved to settings.ini");
+            ImGui::TextColored(kAccent, "Saved");
         }
     }
     ImGui::End();
     if (!open) a.showSettings = false;
 }
 
+void drawHelp(App& a) {
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(640.0f, 0.0f), ImGuiCond_Appearing);
+    bool open = true;
+    if (ImGui::Begin("Keyboard shortcuts", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
+        drawShortcutTable();
+    }
+    ImGui::End();
+    if (!open) a.showHelp = false;
+}
+
+void drawAbout(App& a) {
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    bool open = true;
+    if (ImGui::Begin("About", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(kAccent, "Smiss Capture");
+        ImGui::TextUnformatted("Capture viewer, media player and recorder.");
+        ImGui::TextDisabled("Media Foundation, WASAPI, libmpv and Dear ImGui.");
+    }
+    ImGui::End();
+    if (!open) a.showAbout = false;
+}
+
 void drawToast(App& a) {
     if (Clock::now() >= a.toastUntil || a.toast.empty()) return;
-    ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f));
+    ImGui::SetNextWindowPos(ImVec2(16.0f, 52.0f));
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
     if (ImGui::Begin("##toast", nullptr, flags)) ImGui::TextUnformatted(a.toast.c_str());
@@ -616,11 +886,21 @@ void drawUi(App& a) {
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    bool recent = Clock::now() - a.lastMove < std::chrono::seconds(kHideSeconds);
-    bool visible = recent || a.barHover || a.showSettings;
-    if (visible) drawBar(a);
-    else a.barHover = false;
+    const bool recent = Clock::now() - a.lastMove < std::chrono::seconds(kHideSeconds);
+    const bool windows = a.showSettings || a.showHelp || a.showAbout;
+    const bool visible = recent || a.barHover || a.menuHover || a.menuOpen || windows;
+    if (visible) {
+        drawMenuBar(a);
+        a.menuOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+        drawBottomBar(a);
+    } else {
+        a.barHover = false;
+        a.menuHover = false;
+        a.menuOpen = false;
+    }
     if (a.showSettings) drawSettings(a);
+    if (a.showHelp) drawHelp(a);
+    if (a.showAbout) drawAbout(a);
     drawToast(a);
     updateCursor(a, !visible);
 
@@ -641,7 +921,9 @@ void onKey(App& a, WPARAM vk) {
         else openSettings(a);
         return;
     case VK_ESCAPE:
-        if (a.showSettings) a.showSettings = false;
+        if (a.showHelp) a.showHelp = false;
+        else if (a.showAbout) a.showAbout = false;
+        else if (a.showSettings) a.showSettings = false;
         else if (a.fullscreen) toggleFullscreen(a);
         else DestroyWindow(a.hwnd);
         return;
@@ -745,6 +1027,7 @@ int runViewer(ViewerConfig& cfg) {
     app.cfg = &cfg;
     app.rangeMode = cfg.settings.rangeMode;
     app.audioVol = cfg.settings.audioVolume;
+    app.recent = loadRecent();
     app.lastGood.width = cfg.settings.width;
     app.lastGood.height = cfg.settings.height;
     app.lastGood.fps = cfg.settings.fps;
@@ -804,12 +1087,14 @@ int runViewer(ViewerConfig& cfg) {
         Pending p = app.pending;
         app.pending = kNone;
         if (p == kOpen) openDialog(app);
+        else if (p == kOpenRecent) openFile(app, app.pendingFile);
         else if (p == kFullscreen) toggleFullscreen(app);
         else if (p == kTab) setPlayerMode(app, !app.playerMode);
         else if (p == kRecord) toggleRecord(app);
         else if (p == kClip) toggleClip(app);
         else if (p == kShot) takeScreenshot(app);
         else if (p == kApplyMode) applyCaptureMode(app);
+        else if (p == kRestartAudio) restartAudio(app);
 
         if (app.playerMode) {
             app.mpv.pumpEvents();
@@ -829,16 +1114,10 @@ int runViewer(ViewerConfig& cfg) {
         if (now - lastTitle >= std::chrono::seconds(1)) {
             wchar_t title[260];
             if (app.playerMode) {
-                swprintf(title, 260, L"Smiss Capture  |  Player  |  display %d fps  |  F1 settings, F9 save clip, F12 screenshot", shown);
+                swprintf(title, 260, L"Smiss Capture  |  Player  |  display %d fps", shown);
             } else {
-                const wchar_t* range = app.rangeMode == 0 ? L"auto" : (app.rangeMode == 1 ? L"full" : L"limited");
-                wchar_t audioTxt[48];
-                if (!app.audio.running()) swprintf(audioTxt, 48, L"no audio");
-                else if (app.audio.muted()) swprintf(audioTxt, 48, L"muted");
-                else swprintf(audioTxt, 48, L"vol %d%%", app.audioVol);
                 const wchar_t* recTxt = app.rec.recording() ? L"[REC] " : L"";
-                swprintf(title, 260, L"%lsSmiss Capture  |  capture %d fps  |  display %d fps  |  range %ls  |  %ls  |  F1 settings, F9 record, F12 screenshot",
-                         recTxt, uploaded, shown, range, audioTxt);
+                swprintf(title, 260, L"%lsSmiss Capture  |  capture %d fps  |  display %d fps", recTxt, uploaded, shown);
             }
             SetWindowTextW(app.hwnd, title);
             app.capFps = uploaded;

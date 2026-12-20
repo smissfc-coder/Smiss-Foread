@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "Frame.h"
 
@@ -30,3 +31,7 @@ void loadRecordSettings(Settings& s);
 
 // Writes every setting back to settings.ini.
 void saveSettings(const Settings& s);
+
+// Recently opened files, stored in the [recent] section of settings.ini.
+std::vector<std::wstring> loadRecent();
+void saveRecent(const std::vector<std::wstring>& files);

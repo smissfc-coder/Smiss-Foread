@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <string>
+#include <vector>
 
 #include "Settings.h"
 
@@ -48,4 +49,27 @@ void saveSettings(const Settings& s) {
     put(L"audio", L"volume", std::to_wstring(s.audioVolume), f);
 
     put(L"record", L"mbps", std::to_wstring(s.recordMbps), f);
+}
+
+std::vector<std::wstring> loadRecent() {
+    const std::wstring p = iniFilePath();
+    std::vector<std::wstring> out;
+    for (int i = 0; i < 8; ++i) {
+        wchar_t key[8];
+        swprintf(key, 8, L"f%d", i);
+        wchar_t buf[1024] = {};
+        GetPrivateProfileStringW(L"recent", key, L"", buf, 1024, p.c_str());
+        if (buf[0]) out.push_back(buf);
+    }
+    return out;
+}
+
+void saveRecent(const std::vector<std::wstring>& files) {
+    const std::wstring p = iniFilePath();
+    for (int i = 0; i < 8; ++i) {
+        wchar_t key[8];
+        swprintf(key, 8, L"f%d", i);
+        const std::wstring v = static_cast<size_t>(i) < files.size() ? files[static_cast<size_t>(i)] : std::wstring();
+        put(L"recent", key, v, p.c_str());
+    }
 }
