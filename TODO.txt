@@ -35,7 +35,7 @@ KNOWN GAPS / LIMITS
 - Capture card max: 1440p30, no 4K60/120, no 10-bit
 
 =====================================================
-TO-DO LIST
+TO-DO LIST (player and app, do these first)
 =====================================================
 1. PLAYER FEATURES
    [ ] Playlist
@@ -43,6 +43,7 @@ TO-DO LIST
    [ ] Chapter list
    [ ] Loop and A-B repeat
    [ ] Media info panel
+   [ ] Right-click menu on the player with "Open in editor" (needs the editor)
 
 2. RECORDING
    [ ] Recording format choice (user wants to choose the format)
@@ -52,12 +53,54 @@ TO-DO LIST
    [ ] Apply all settings live, no restart
        (hardware decoding, start volume, and anything else still needing a restart)
 
-4. VIDEO EDITOR (advanced)
-   Note: Kdenlive was only an example of the kind of tool wanted, not something
-   to copy. We design our own editor.
-   [ ] Define expectations / feature list (to discuss)
-   [ ] Engine decision (MLT vs FFmpeg libraries vs custom) after the feature list
-   [ ] Timeline, preview, effects, export - details after discussion
+=====================================================
+4. VIDEO EDITOR - REQUIREMENTS (from the user, 2026-12-21)
+=====================================================
+General
+- Kdenlive was only an example of the kind of tool wanted, not something to copy.
+  We design our own, more advanced editor.
+- Main use: gameplay footage, plus other kinds of video.
+- Hardware: 16 GB RAM, Intel i7 11th gen with integrated GPU (no dedicated GPU).
+  => proxies, GPU shaders where possible, Intel Quick Sync for export.
+- The editor and the player are two separate modes of the same app.
+- The project must be saved before going back from the editor to the player.
+- Right-click in the player -> "Open in editor".
+
+MUST HAVE (priority)
+[ ] Unlimited number of video tracks and audio tracks (user can add as many as wanted)
+[ ] Transitions and fades
+[ ] Keyframe animation: position, scale, opacity
+[ ] Chroma key (very important)
+[ ] Color correction (as effects)
+[ ] Titles and text animation - must be EASY. Predefined animation styles; the user
+    is open to an online source of predefined styles (check licensing/offline use).
+[ ] Audio: mixing, noise removal, waveform view - with simple, easy controls
+[ ] Speed ramps and slow motion (fine as effects or as a clip feature)
+[ ] Stabilization
+[ ] Proxy editing (1080p and 2K proxies to start)
+[ ] Select a region of a video (or screenshot-crop it) and use it as an image/overlay in
+    the editor. The SELECT option (drag a rectangle on the video) is the emphasis.
+[ ] Emojis and GIFs placed on the video
+
+LATER (not urgent)
+[ ] Auto subtitles from audio (inspired by the text editor workflow)
+
+Export
+[ ] Same output quality options as Kdenlive
+[ ] PRIORITY: YouTube-compatible formats, normal videos AND Shorts
+    - Normal video: MP4, H.264 High profile, AAC-LC 48 kHz, 4:2:0, progressive.
+      YouTube bitrate guide (SDR, 30 fps / 60 fps): 1080p 8 / 12 Mbps,
+      1440p 16 / 24 Mbps, 2160p 35-45 / 53-68 Mbps.
+    - Shorts: vertical 9:16 (1080x1920) or square, up to 3 minutes.
+[ ] Use Intel Quick Sync (hardware H.264) when available
+
+User priorities for the editor: (2) the feature list above, and (4) YouTube-first export.
+
+OPEN DESIGN DECISIONS
+- Engine: MLT vs FFmpeg libraries vs custom pipeline
+- Text animation: built-in presets vs downloadable template packs (licensing)
+- GIF/emoji source: local files vs an online library
+- Noise removal and stabilization method (FFmpeg filters vs other libraries)
 
 =====================================================
 EXCLUDED FOR NOW
