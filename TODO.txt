@@ -1,0 +1,74 @@
+SMISS CAPTURE - STATUS AND TO-DO LIST
+Last updated: 2026-12-21
+
+=====================================================
+DONE SO FAR
+=====================================================
+Capture
+- Media Foundation capture, 1080p60 YUY2, D3D11 viewer
+- Capture audio passthrough (device set in settings.ini [audio] device=USB3.0 Audio)
+- Live capture-mode switching (menu or Settings), reverts on failure
+- Recording to H.264/AAC MP4 in Videos\Smiss Captures (20 Mbps default)
+- Color range control (auto / full / limited)
+- Screenshots to PNG in Pictures\Smiss Captures (F12 / Snap)
+- Cursor hides together with the bars
+
+Player
+- libmpv playback, hardware decoding, drag and drop, recent files
+- Seek, speed, volume, audio and subtitle track cycling
+- Clip saving to MKV without re-encoding (F9)
+- Window fit modes (keep / fit to video / fit once) and aspect ratio menu
+  (commit d34722e - NOT YET TESTED)
+
+Interface
+- Dear ImGui, dark theme, blue accent, Segoe UI font
+- Top menu bar: File, Capture, Player, View, Help
+- Tabbed Settings window (General, Capture, Audio, Recording, Player, Shortcuts)
+- Redesigned bottom control bar, shortcuts window, About window
+- Bars auto-hide after 3 seconds without mouse movement
+
+=====================================================
+KNOWN GAPS / LIMITS
+=====================================================
+- Hardware decoding setting and start volume apply only after restart
+- Capture mode list only shows YUY2 modes (card also offers NV12, MJPG)
+- Capture card max: 1440p30, no 4K60/120, no 10-bit
+
+=====================================================
+TO-DO LIST
+=====================================================
+1. PLAYER FEATURES
+   [ ] Playlist
+   [ ] Subtitles (load external files, track selection, styling)
+   [ ] Chapter list
+   [ ] Loop and A-B repeat
+   [ ] Media info panel
+
+2. RECORDING
+   [ ] Recording format choice (user wants to choose the format)
+       Ideas: MP4 / MKV, bitrate presets, hardware encoder option
+
+3. SETTINGS
+   [ ] Apply all settings live, no restart
+       (hardware decoding, start volume, and anything else still needing a restart)
+
+4. VIDEO EDITOR (advanced)
+   Note: Kdenlive was only an example of the kind of tool wanted, not something
+   to copy. We design our own editor.
+   [ ] Define expectations / feature list (to discuss)
+   [ ] Engine decision (MLT vs FFmpeg libraries vs custom) after the feature list
+   [ ] Timeline, preview, effects, export - details after discussion
+
+=====================================================
+EXCLUDED FOR NOW
+=====================================================
+- High-DPI scaling
+- HDR
+
+=====================================================
+BUILD
+=====================================================
+git pull
+cmake --preset win-x64
+cmake --build --preset release
+.\build\Release\smiss_capture.exe
